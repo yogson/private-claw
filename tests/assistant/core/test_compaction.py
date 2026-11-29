@@ -304,10 +304,12 @@ class TestBuildReplayWithCompaction:
             _rec(sequence=1, turn_id="t1"),
             _terminal(sequence=2, turn_id="t1"),
         ]
-        # Budget=1: only room for compaction summary, not the turn
+        # Budget=1: only room for compaction summary, not the turn; the dropped
+        # turn is announced by the gap marker (not counted against the budget).
         result = build_replay(records, budget=1)
-        assert len(result) == 1
+        assert len(result) == 2
         assert result[0].record_type == SessionRecordType.COMPACTION_SUMMARY
+        assert "replay_gap" in result[1].payload
 
 
 # ---------------------------------------------------------------------------
@@ -399,6 +401,29 @@ class TestChatCompactionService:
         """Whitespace-only prompt causes Agent to receive the built-in SUMMARIZER_PROMPT."""
         svc_ws = ChatCompactionService(model_id="claude-haiku-4-5", prompt="   ")
         assert svc_ws._agent._system_prompts == (SUMMARIZER_PROMPT,)
+
+
+@pytest.mark.asyncio
+async def test_summarize_passes_current_utc_time_to_summarizer() -> None:
+    """The summarizer input starts with the current UTC date/time, so the model does not
+    guess "today" (it wrote a wrong date before). Sent with the input, not the system
+    prompt, so it also reaches a custom compaction_prompt."""
+    from assistant.agent.interfaces import LLMMessage, MessageRole
+
+    svc = ChatCompactionService.__new__(ChatCompactionService)
+    svc._max_tokens = 1024
+    svc._agent = MagicMock()
+    svc._agent.run = AsyncMock(return_value=MagicMock(output="summary"))
+
+    now = datetime(2026, 11, 27, 9, 32, tzinfo=UTC)
+    out = await svc.summarize(
+        [LLMMessage(role=MessageRole.USER, content="hello")], "trace-1", now=now
+    )
+
+    assert out == "summary"
+    prompt = svc._agent.run.call_args.args[0]
+    assert prompt.startswith("[Current date and time: 2026-11-27 09:32 UTC.")
+    assert "USER: hello" in prompt
 
 
 # ---------------------------------------------------------------------------

@@ -8,6 +8,7 @@ import pytest
 from assistant.store.filesystem.replay import build_replay
 from assistant.store.filesystem.session import FilesystemSessionStore
 from assistant.store.models import (
+    REPLAY_GAP_PAYLOAD_KEY,
     SessionRecord,
     SessionRecordType,
     SystemMessageScope,
@@ -249,7 +250,8 @@ def test_budget_drops_oldest_turn_first() -> None:
         _terminal(sequence=3, turn_id="t2"),
     ]
     result = build_replay(records, budget=1)
-    assert all(r.turn_id == "t2" for r in result)
+    # The gap marker for the dropped t1 is not counted against the budget.
+    assert [r.turn_id for r in result if REPLAY_GAP_PAYLOAD_KEY not in r.payload] == ["t2"]
 
 
 def test_budget_zero_returns_empty() -> None:
@@ -361,4 +363,62 @@ async def test_replay_for_turn_budget_enforced(session_store: FilesystemSessionS
         ]
     )
     result = await session_store.replay_for_turn("s1", budget=1)
-    assert all(r.turn_id == "t2" for r in result)
+    assert [r.turn_id for r in result if REPLAY_GAP_PAYLOAD_KEY not in r.payload] == ["t2"]
+
+
+# ---------------------------------------------------------------------------
+# Gap marker: dropped (unsummarized) turns are never omitted silently
+# ---------------------------------------------------------------------------
+
+
+def _summary(sequence: int) -> SessionRecord:
+    return _rec(
+        sequence=sequence,
+        turn_id=f"compaction-{sequence}",
+        record_type=SessionRecordType.COMPACTION_SUMMARY,
+        payload={"message_id": f"sum-{sequence}", "content": "summary", "scope": "session"},
+    )
+
+
+def _turn(start: int, turn_id: str, ts: datetime) -> list[SessionRecord]:
+    """A complete 3-record model-facing turn (user, assistant, terminal) at ``ts``."""
+    records = [
+        _rec(sequence=start, turn_id=turn_id),
+        _rec(
+            sequence=start + 1,
+            turn_id=turn_id,
+            record_type=SessionRecordType.ASSISTANT_MESSAGE,
+            payload={"message_id": f"a-{start}", "content": "answer"},
+        ),
+        _terminal(sequence=start + 2, turn_id=turn_id),
+    ]
+    return [r.model_copy(update={"timestamp": ts}) for r in records]
+
+
+def test_gap_marker_inserted_between_summaries_and_tail_when_turns_dropped() -> None:
+    base = datetime(2026, 11, 27, 9, 0, tzinfo=UTC)
+    records = [_system(0), _summary(1)]
+    for i in range(6):
+        records += _turn(10 + 3 * i, f"t{i}", base.replace(minute=10 * i))
+    # system + summary + 2 turns x 2 model records = 6: turns t0..t3 are dropped.
+    result = build_replay(records, budget=6)
+
+    gaps = [r for r in result if REPLAY_GAP_PAYLOAD_KEY in r.payload]
+    assert len(gaps) == 1
+    gap = gaps[0]
+    assert result.index(gap) == 2  # right after system message and summaries
+    assert gap.record_type == SessionRecordType.USER_MESSAGE
+    assert gap.payload[REPLAY_GAP_PAYLOAD_KEY] == {"dropped_turns": 4, "dropped_records": 8}
+    content = gap.payload["content"]
+    assert "4 earlier turns (8 records" in content
+    assert "not covered by any summary" in content
+    assert "2026-11-27 09:00 UTC to 2026-11-27 09:30 UTC" in content
+    # The marker never evicts a turn: t4 and t5 are kept in full.
+    assert [r.turn_id for r in result[3:]] == ["t4", "t4", "t5", "t5"]
+
+
+def test_no_gap_marker_when_nothing_dropped() -> None:
+    base = datetime(2026, 11, 27, 9, 0, tzinfo=UTC)
+    records = [_summary(0)] + _turn(1, "t1", base) + _turn(4, "t2", base)
+    result = build_replay(records, budget=50)
+    assert not any(REPLAY_GAP_PAYLOAD_KEY in r.payload for r in result)
