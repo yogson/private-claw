@@ -31,6 +31,7 @@ from assistant.agent.pydantic_ai_agent import (
     _normalize_candidate_for_upsert,
 )
 from assistant.agent.tools import TurnDeps
+from assistant.core.config.schemas import ModelConfig
 from assistant.store.models import SessionRecordType
 
 
@@ -418,6 +419,7 @@ class TestRunTurnExceptionWrapping:
         adapter = PydanticAITurnAdapter.__new__(PydanticAITurnAdapter)
         adapter._model_id = "anthropic:test"
         adapter._max_tokens = 1024
+        adapter._model_config = ModelConfig(default_model_id="test", model_allowlist=["test"])
         adapter._system_prompt = "test"
         adapter._agent = mock_agent
 

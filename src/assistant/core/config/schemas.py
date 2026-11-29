@@ -148,6 +148,14 @@ class ModelConfig(BaseModel):
     quality_routing: QualityRouting = QualityRouting.QUALITY_FIRST
     max_tokens_default: int = Field(default=4096, ge=1)
     prompt_trace_enabled: bool = False
+    # Anthropic prompt caching of the replayed conversation history: a moving cache
+    # breakpoint at the end of the messages, so later requests of a turn and the next
+    # turn read the history from cache. The system prompt and tool definitions are
+    # always cached. Ignored for non-Anthropic models.
+    prompt_cache_history: bool = True
+    # TTL of the history cache entry. "1h" keeps the history cached across longer
+    # pauses between turns (1h writes cost 2x base input vs 1.25x for "5m").
+    prompt_cache_history_ttl: Literal["5m", "1h"] = "5m"
 
     @field_validator("model_allowlist")
     @classmethod

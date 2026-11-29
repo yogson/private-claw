@@ -8,3 +8,5 @@ model_allowlist:
 - claude-haiku-4-5
 quality_routing: quality_first
 prompt_trace_enabled: true
+prompt_cache_history: true
+prompt_cache_history_ttl: 5m
