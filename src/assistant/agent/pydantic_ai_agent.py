@@ -35,7 +35,7 @@ from assistant.agent.system_prompt_builder import _compose_system_prompt, curren
 from assistant.agent.tools import TurnDeps, get_agent_mcp_toolsets, get_agent_tools
 from assistant.agent.tools.registry import ActiveCapabilities, active_capabilities_for
 from assistant.core.capabilities.snapshot import CapabilitySnapshot
-from assistant.core.config.schemas import RuntimeConfig
+from assistant.core.config.schemas import ModelConfig, RuntimeConfig
 from assistant.extensions.first_party.memory import normalize_candidate_for_upsert
 
 logger = structlog.get_logger(__name__)
@@ -178,6 +178,35 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def _is_anthropic_model(model: str) -> bool:
+    """Whether *model* (a pydantic-ai model string) is served by the Anthropic provider."""
+    return model.startswith(("anthropic:", "claude-"))
+
+
+def _cache_settings(model: str, model_config: ModelConfig) -> dict[str, Any]:
+    """Anthropic prompt-cache model settings for one turn on *model*.
+
+    The system prompt and tool definitions always get explicit breakpoints. When
+    ``prompt_cache_history`` is on, ``anthropic_cache`` adds Anthropic's automatic
+    (top-level) cache breakpoint: the server puts it on the last cacheable block and
+    it moves forward as the conversation grows, so every later request of the turn
+    (tool loop) and the next turn read the replayed history from cache instead of
+    paying full input price for it. It takes 1 of Anthropic's 4 breakpoint slots;
+    pydantic-ai trims excess explicit message breakpoints to stay within the limit.
+
+    Returns no settings for non-Anthropic models.
+    """
+    if not _is_anthropic_model(model):
+        return {}
+    settings: dict[str, Any] = {
+        "anthropic_cache_instructions": True,
+        "anthropic_cache_tool_definitions": True,
+    }
+    if model_config.prompt_cache_history:
+        settings["anthropic_cache"] = model_config.prompt_cache_history_ttl
+    return settings
+
+
 def _create_agent(
     model_id: str,
     system_prompt: str,
@@ -227,6 +256,7 @@ class PydanticAITurnAdapter:
             )
         active = active_capabilities_for(config, snapshot)
         self._clock = clock
+        self._model_config = config.model
         self._revision = snapshot.revision
         self._system_prompt = _compose_system_prompt(active)
         self._agent = _create_agent(
@@ -279,16 +309,16 @@ class PydanticAITurnAdapter:
                 ModelRequest(parts=[SystemPromptPart(content=self._system_prompt)]),
                 *history,
             ]
+        run_model = effective_model or self._model_id
         model_settings: dict[str, Any] = {
             "max_tokens": self._max_tokens,
-            "anthropic_cache_instructions": True,
-            "anthropic_cache_tool_definitions": True,
+            **_cache_settings(run_model, self._model_config),
         }
         async with self._agent.iter(  # type: ignore[call-overload]
             user_prompt,
             message_history=history,
             deps=deps,
-            model=effective_model or self._model_id,
+            model=run_model,
             model_settings=model_settings,
         ) as agent_run:
             streamed_texts: list[str] = []

@@ -393,7 +393,7 @@ Configuration schema baseline:
 |---|---|---|---|
 | `config/app.yaml` | `runtime_mode`, `data_root`, `timezone` | `log_level`, `logfire_token` | `runtime_mode=prod`, `timezone=UTC` |
 | `config/channel.telegram.yaml` | `bot_token`, `allowlist` | `poll_timeout_seconds`, `poll_interval_seconds`, `startup_drop_pending_updates`, `mtproto_api_id`, `mtproto_api_hash`, `transcription_timeout_seconds`, `throttle_max_per_minute` | `poll_timeout_seconds=30`, `poll_interval_seconds=0` |
-| `config/model.yaml` | `default_model_id`, `model_allowlist` | `quality_routing`, `max_tokens_default` | `quality_routing=quality_first` |
+| `config/model.yaml` | `default_model_id`, `model_allowlist` | `quality_routing`, `max_tokens_default`, `prompt_cache_history`, `prompt_cache_history_ttl` | `quality_routing=quality_first`, `prompt_cache_history=true`, `prompt_cache_history_ttl=5m` |
 | `config/capabilities.yaml` | `allowed_capabilities` | `denied_capabilities`, `command_allowlist` | `denied_capabilities=[]` |
 | `config/mcp_servers.yaml` | `servers` | `defaults`, `timeouts` | `defaults.enabled=true` |
 | `config/scheduler.yaml` | `tick_seconds`, `retry_policy` | `max_lateness_seconds` | `tick_seconds=10` |
