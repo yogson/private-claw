@@ -157,6 +157,28 @@ class TestCompactionConfig:
         with pytest.raises(ValueError, match="replay_token_budget"):
             CompactionConfig(token_threshold=120_000, replay_token_budget=100_000)
 
+    def test_replay_token_budget_default_capped_at_ceiling(self) -> None:
+        cfg = CompactionConfig(token_threshold=400_000)
+        assert cfg.replay_token_budget is None
+        assert cfg.effective_replay_token_budget == 600_000
+
+    def test_replay_token_budget_above_ceiling_rejected(self) -> None:
+        with pytest.raises(ValueError, match="replay_token_budget"):
+            CompactionConfig(token_threshold=120_000, replay_token_budget=600_001)
+
+    def test_replay_token_budget_at_ceiling_accepted(self) -> None:
+        cfg = CompactionConfig(token_threshold=120_000, replay_token_budget=600_000)
+        assert cfg.effective_replay_token_budget == 600_000
+
+    def test_token_threshold_above_ceiling_rejected(self) -> None:
+        with pytest.raises(ValueError, match="token_threshold"):
+            CompactionConfig(token_threshold=600_001)
+
+    def test_config_without_replay_budget_key_still_loads(self) -> None:
+        cfg = CompactionConfig.model_validate({"enabled": True, "token_threshold": 60_000})
+        assert cfg.replay_token_budget is None
+        assert cfg.effective_replay_token_budget == 120_000
+
     def test_shipped_compaction_yaml_uses_derived_replay_budget(self) -> None:
         path = Path(__file__).parents[3] / "config" / "compaction.yaml"
         cfg = CompactionConfig.model_validate(yaml.safe_load(path.read_text()))

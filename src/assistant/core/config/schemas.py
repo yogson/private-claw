@@ -408,6 +408,11 @@ class StoreConfig(BaseModel):
     idempotency_retention_seconds: int = Field(default=86400, ge=1)
 
 
+# Ceiling for replayed history (estimated tokens): leaves room in a 1M-token context
+# window for the system prompt/tools and max_tokens of the response.
+MAX_REPLAY_TOKEN_BUDGET = 600_000
+
+
 class CompactionConfig(BaseModel):
     """Chat compaction configuration (config/compaction.yaml)."""
 
@@ -423,8 +428,8 @@ class CompactionConfig(BaseModel):
         description=(
             "Max estimated tokens of replayed session history (summaries always "
             "included); older turns beyond it are dropped and force a compaction. "
-            "Empty: 2 x token_threshold. Must be >= token_threshold, so compaction "
-            "by threshold fires before replay drops turns."
+            "Empty: min(2 x token_threshold, 600000). Must be >= token_threshold, so "
+            "compaction by threshold fires before replay drops turns, and <= 600000."
         ),
     )
     compaction_prompt: str = Field(
@@ -436,20 +441,31 @@ class CompactionConfig(BaseModel):
     )
 
     @model_validator(mode="after")
-    def _replay_budget_not_below_threshold(self) -> "CompactionConfig":
-        if self.replay_token_budget is not None and self.replay_token_budget < self.token_threshold:
+    def _replay_budget_within_bounds(self) -> "CompactionConfig":
+        if self.token_threshold > MAX_REPLAY_TOKEN_BUDGET:
             raise ValueError(
-                f"replay_token_budget ({self.replay_token_budget}) must be >= "
+                f"token_threshold ({self.token_threshold}) must be <= "
+                f"{MAX_REPLAY_TOKEN_BUDGET}, the replay token budget ceiling"
+            )
+        budget = self.replay_token_budget
+        if budget is not None and budget < self.token_threshold:
+            raise ValueError(
+                f"replay_token_budget ({budget}) must be >= "
                 f"token_threshold ({self.token_threshold})"
+            )
+        if budget is not None and budget > MAX_REPLAY_TOKEN_BUDGET:
+            raise ValueError(
+                f"replay_token_budget ({budget}) must be <= {MAX_REPLAY_TOKEN_BUDGET} "
+                "to leave room for the system prompt and response in the context window"
             )
         return self
 
     @property
     def effective_replay_token_budget(self) -> int:
-        """Replay token budget in effect: the configured value, else 2 x token_threshold."""
+        """Replay token budget in effect: the configured value, else min(2 x threshold, ceiling)."""
         if self.replay_token_budget is not None:
             return self.replay_token_budget
-        return 2 * self.token_threshold
+        return min(2 * self.token_threshold, MAX_REPLAY_TOKEN_BUDGET)
 
 
 class RecapConfig(BaseModel):

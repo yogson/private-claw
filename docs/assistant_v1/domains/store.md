@@ -110,7 +110,7 @@ Invariants:
 - for interrupted turns:
   - either synthesize terminal closure (`turn_terminal=status=interrupted`) during recovery,
   - or exclude incomplete suffix from model-facing replay until repaired.
-- enforce context budget by dropping oldest complete turns first: `budget` caps the record count, `token_budget` caps the estimated tokens (model-facing chars / 2 + 8 per record); compaction summaries and the system message are never dropped for the token budget. The orchestrator replays with `compaction.replay_token_budget` (empty = 2 x `token_threshold`) and a 5000-record safety cap;
+- enforce context budget by dropping oldest complete turns first: `budget` caps the record count, `token_budget` caps the estimated tokens (model-facing chars / 2 + 8 per record); compaction summaries and the system message are never dropped for the token budget. The orchestrator replays with `compaction.replay_token_budget` (empty = min(2 x `token_threshold`, 600000); an explicit value must be in `token_threshold`..600000, and `token_threshold` itself <= 600000) and a 5000-record safety cap;
 - when turns are dropped, insert a synthetic gap-marker `user_message` (payload key `replay_gap` with dropped turn/record/estimated-token counts) between the compaction summaries and the visible tail; the orchestrator uses it to force compaction of the dropped (never summarized) turns before the turn.
 
 Replay correctness guarantees:
