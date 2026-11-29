@@ -11,12 +11,24 @@ from typing import Any
 import httpx2
 import pytest
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart
+from pydantic_ai.messages import (
+    BinaryContent,
+    CachePoint,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.providers.anthropic import AnthropicProvider
 
-from assistant.agent.pydantic_ai_agent import PydanticAITurnAdapter, _cache_settings
+from assistant.agent.pydantic_ai_agent import (
+    PydanticAITurnAdapter,
+    _cache_settings,
+    _with_history_cache_point,
+)
 from assistant.agent.tools import TurnDeps
 from assistant.core.capabilities.catalog import CapabilityCatalog
 from assistant.core.config.loader import ConfigLoader
@@ -227,3 +239,177 @@ async def test_non_anthropic_model_unaffected(config: RuntimeConfig) -> None:
     (messages,) = seen
     assert all(isinstance(m, ModelRequest | ModelResponse) for m in messages)
     assert "cache_control" not in repr(messages)
+
+
+# ---------------------------------------------------------------------------
+# Cross-turn hits: explicit breakpoint after the last replayed user prompt
+# ---------------------------------------------------------------------------
+
+LOOKBACK_BLOCKS = 20  # Anthropic checks ~20 blocks back from a breakpoint for a hit
+
+
+def _tool_rounds(rounds: int) -> list[dict[str, Any]]:
+    """Replayed body of a long turn: ``rounds`` tool call/result pairs, then the answer."""
+    messages: list[dict[str, Any]] = []
+    for i in range(rounds):
+        messages.append(
+            {
+                "role": "assistant",
+                "content": "",
+                "content_blocks": [
+                    {"type": "tool_use", "id": f"toolu_{i}", "name": "read", "input": {"i": i}}
+                ],
+            }
+        )
+        messages.append(
+            {
+                "role": "user",
+                "content": "",
+                "content_blocks": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": f"toolu_{i}",
+                        "tool_name": "read",
+                        "content": f"result {i}",
+                    }
+                ],
+            }
+        )
+    messages.append({"role": "assistant", "content": "long turn answer"})
+    return messages
+
+
+def _blocks(body: dict[str, Any]) -> list[dict[str, Any]]:
+    """Top-level message content blocks in request order (Anthropic's block positions)."""
+    out: list[dict[str, Any]] = []
+    for message in body["messages"]:
+        if isinstance(message["content"], list):
+            out.extend(message["content"])
+        else:
+            out.append({"type": "text", "text": message["content"]})
+    return out
+
+
+def _without_cache_control(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{k: v for k, v in block.items() if k != "cache_control"} for block in blocks]
+
+
+def _message_breakpoints(body: dict[str, Any]) -> list[int]:
+    return [i for i, block in enumerate(_blocks(body)) if "cache_control" in block]
+
+
+async def _first_request(config: RuntimeConfig, messages: list[dict[str, Any]]) -> dict[str, Any]:
+    bodies: list[dict[str, Any]] = []
+    model = _recording_model(
+        bodies, [_message_response([{"type": "text", "text": "ok"}], "end_turn")]
+    )
+    await _run(_adapter(config), model, messages)
+    return bodies[0]
+
+
+@pytest.mark.asyncio
+async def test_next_turn_breakpoint_lands_on_the_entry_the_previous_turn_wrote(
+    config: RuntimeConfig,
+) -> None:
+    # Turn N: its first request's automatic breakpoint caches "history + prompt N".
+    prompt_n = {"role": "user", "content": "do a long task"}
+    turn_n = await _first_request(config, [*HISTORY, prompt_n])
+    entry_n = _blocks(turn_n)
+
+    # Turn N ran 12 tool rounds. Turn N+1 replays it (simplified) and asks again.
+    replayed = [*HISTORY, prompt_n, *_tool_rounds(12)]
+    turn_next = await _first_request(config, [*replayed, {"role": "user", "content": "follow-up"}])
+    blocks = _blocks(turn_next)
+
+    # The replayed prefix is byte-identical to turn N's first request (minus markers).
+    assert _without_cache_control(blocks[: len(entry_n)]) == _without_cache_control(entry_n)
+    # The explicit breakpoint sits on prompt N: exactly where turn N's entry ends.
+    assert _message_breakpoints(turn_next) == [len(entry_n) - 1]
+    assert blocks[len(entry_n) - 1]["text"] == "do a long task"
+    # The automatic breakpoint (last block) alone would look back too few blocks to
+    # reach that entry, so without the explicit one the whole history is rewritten.
+    assert len(blocks) - len(entry_n) > LOOKBACK_BLOCKS
+    assert turn_next["cache_control"] == {"type": "ephemeral", "ttl": "5m"}
+    assert _breakpoint_count(turn_next) == MAX_CACHE_BREAKPOINTS
+
+
+@pytest.mark.asyncio
+async def test_history_breakpoint_stays_on_every_request_of_the_tool_loop(
+    config: RuntimeConfig,
+) -> None:
+    bodies: list[dict[str, Any]] = []
+    model = _recording_model(
+        bodies,
+        [
+            _message_response(
+                [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_live",
+                        "name": "check_subagent_status",
+                        "input": {"task_id": "task-1"},
+                    }
+                ],
+                "tool_use",
+            ),
+            _message_response([{"type": "text", "text": "done"}], "end_turn"),
+        ],
+    )
+    await _run(_adapter(config), model, [*HISTORY, {"role": "user", "content": "third question"}])
+
+    assert len(bodies) == 2
+    for body in bodies:
+        (marked,) = _message_breakpoints(body)
+        # The last replayed user prompt, not the live prompt or the tool loop.
+        assert _blocks(body)[marked]["text"] == "second question"
+        assert "cache_control" in body
+        assert _breakpoint_count(body) <= MAX_CACHE_BREAKPOINTS
+
+
+@pytest.mark.asyncio
+async def test_history_breakpoint_one_hour_ttl_keeps_ttl_order(config: RuntimeConfig) -> None:
+    body = await _first_request(
+        _with_model_config(config, prompt_cache_history_ttl="1h"),
+        [*HISTORY, *_tool_rounds(3), {"role": "user", "content": "next"}],
+    )
+    (marked,) = _message_breakpoints(body)
+    assert _blocks(body)[marked] == {
+        "text": "second question",
+        "type": "text",
+        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+    }
+    # Tools -> system -> messages -> automatic: 1h everywhere, never 5m before 1h.
+    assert [cc.get("ttl") for cc in _block_breakpoints(body)] == ["1h", "1h", "1h"]
+    assert body["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert _breakpoint_count(body) == MAX_CACHE_BREAKPOINTS
+
+
+def _first_user_content(message: ModelMessage) -> Any:
+    assert isinstance(message, ModelRequest)
+    part = message.parts[0]
+    assert isinstance(part, UserPromptPart)
+    return part.content
+
+
+def test_history_cache_point_marks_last_user_prompt_without_mutating_history() -> None:
+    image = BinaryContent(data=b"png", media_type="image/png")
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content="first")]),
+        ModelResponse(parts=[TextPart(content="answer")]),
+        ModelRequest(parts=[UserPromptPart(content=["look", image])]),
+        ModelResponse(parts=[TextPart(content="seen")]),
+    ]
+    marked = _with_history_cache_point(history, "1h")
+
+    assert marked[:2] == history[:2] and marked[3] is history[3]
+    assert _first_user_content(marked[2]) == ["look", image, CachePoint(ttl="1h")]
+    # The caller's history is unchanged.
+    assert _first_user_content(history[2]) == ["look", image]
+    assert _with_history_cache_point(history[1:2], "5m") == history[1:2]
+
+
+@pytest.mark.asyncio
+async def test_first_turn_has_no_explicit_message_breakpoint(config: RuntimeConfig) -> None:
+    body = await _first_request(config, [{"role": "user", "content": "hello"}])
+    assert _message_breakpoints(body) == []
+    assert body["cache_control"] == {"type": "ephemeral", "ttl": "5m"}

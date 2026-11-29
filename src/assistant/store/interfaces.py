@@ -226,6 +226,8 @@ class SessionStoreInterface(ABC):
         - Context budget is enforced by dropping the oldest complete turns first:
           ``budget`` caps the record count, ``token_budget`` (optional) caps the
           estimated tokens. Compaction summaries are never dropped for the token budget.
+          Over the token budget, turns are dropped down to a low watermark of it, so
+          the replayed prefix stays the same for the next turns.
         - Output is deterministic for the same persisted input and budget.
         """
 

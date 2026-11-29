@@ -35,6 +35,11 @@ _MODEL_TURN_TYPES = frozenset(
 _CHARS_PER_TOKEN = 2
 # Per-record framing (role, content-block and tool_use/tool_result wrappers).
 _RECORD_OVERHEAD_TOKENS = 8
+# When the token budget forces dropping turns, drop down to this fraction of the budget
+# (low watermark) instead of just below it. The replay then has room to grow for several
+# turns with the same first visible turn, so its prefix (and the provider's prompt cache
+# of it) stays stable instead of shifting by one turn on every turn.
+REPLAY_TOKEN_LOW_WATERMARK = 0.75
 
 
 def estimate_record_tokens(record: SessionRecord) -> int:
@@ -72,7 +77,10 @@ def build_replay(
     - For each complete turn, strips non-model-facing record types and
       removes orphan tool_result records (no matching tool_call).
     - Drops oldest complete turns until the total fits within budget (records)
-      and token_budget (estimated tokens, see ``estimate_record_tokens``). When it
+      and token_budget (estimated tokens, see ``estimate_record_tokens``). Over the
+      token budget it drops down to ``REPLAY_TOKEN_LOW_WATERMARK`` of it, and the
+      cut is replayed turn by turn (see ``_replay_cut``) so it stays put until the
+      visible turns outgrow the budget again. When it
       drops any, a synthetic gap-marker user_message (payload key
       ``REPLAY_GAP_PAYLOAD_KEY``) is inserted between the summaries and the
       visible tail, so the omission is never silent. The marker is not counted
@@ -90,7 +98,7 @@ def build_replay(
         token_budget: Maximum estimated tokens of the replay (``None``: no token
                 limit). The system message and the compaction summaries always
                 count against it but are never dropped for it; when exceeded, the
-                oldest complete turns are dropped first.
+                oldest complete turns are dropped first, down to the low watermark.
 
     Returns:
         Ordered list of records ready for model context injection.
@@ -122,27 +130,51 @@ def build_replay(
     # Summaries and the system message are always kept under the token budget.
     remaining_tokens = None if token_budget is None else token_budget - _estimate_tokens(result)
     slot_tokens = [_estimate_tokens(s) for s in turn_slots]
-    turn_records = sum(len(s) for s in turn_slots)
-    turn_tokens = sum(slot_tokens)
-
-    dropped: list[list[SessionRecord]] = []
-    dropped_tokens = 0
-    while turn_slots and (
-        turn_records > remaining_budget
-        or (remaining_tokens is not None and turn_tokens > remaining_tokens)
-    ):
-        slot = turn_slots.pop(0)
-        tokens = slot_tokens.pop(0)
-        dropped.append(slot)
-        dropped_tokens += tokens
-        turn_records -= len(slot)
-        turn_tokens -= tokens
+    cut = _replay_cut([len(s) for s in turn_slots], slot_tokens, remaining_budget, remaining_tokens)
+    dropped = turn_slots[:cut]
     if dropped and budget > 0:
-        result.append(_gap_marker(dropped, dropped_tokens))
+        result.append(_gap_marker(dropped, sum(slot_tokens[:cut])))
 
-    for slot in turn_slots:
+    for slot in turn_slots[cut:]:
         result.extend(slot)
     return result
+
+
+def _replay_cut(
+    slot_records: list[int], slot_tokens: list[int], max_records: int, max_tokens: int | None
+) -> int:
+    """Number of oldest turns to drop so the rest fits ``max_records`` and ``max_tokens``.
+
+    Replays the turns oldest to newest as if replay had run after each of them: a turn
+    that pushes the visible turns over ``max_tokens`` drops the oldest ones down to
+    ``REPLAY_TOKEN_LOW_WATERMARK * max_tokens`` (never the newest turn for the watermark
+    alone), and the cut stays where it is while the visible turns still fit. So a new
+    turn moves the cut only when the budget is exceeded again, not on every turn. The
+    cut depends only on the records, so it needs no stored state; compaction (which
+    removes the summarized turns) starts it over.
+
+    ``max_records`` is a hard cap with no watermark: over it, the fewest turns needed
+    are dropped. A turn bigger than the budget on its own is dropped too.
+    """
+    cut = 0
+    records = 0
+    tokens = 0
+    for newest in range(len(slot_tokens)):
+        records += slot_records[newest]
+        tokens += slot_tokens[newest]
+        if max_tokens is not None and tokens > max_tokens:
+            low_watermark = math.floor(max_tokens * REPLAY_TOKEN_LOW_WATERMARK)
+            while cut < newest and tokens > low_watermark:
+                records -= slot_records[cut]
+                tokens -= slot_tokens[cut]
+                cut += 1
+        while cut <= newest and (
+            records > max_records or (max_tokens is not None and tokens > max_tokens)
+        ):
+            records -= slot_records[cut]
+            tokens -= slot_tokens[cut]
+            cut += 1
+    return cut
 
 
 def _estimate_tokens(records: list[SessionRecord]) -> int:

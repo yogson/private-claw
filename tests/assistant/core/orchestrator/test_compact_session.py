@@ -1122,8 +1122,9 @@ class TestReplayDropForcesCompaction:
             c for c in mock_logger.warning.call_args_list if c.args[0] == "replay.turns_dropped"
         )
         assert dropped_call.kwargs["session_id"] == "s1"
-        assert dropped_call.kwargs["dropped_turns"] == 4
-        assert dropped_call.kwargs["dropped_records"] == 24
+        # Over the budget, replay drops down to the low watermark: 6 turns, not 4.
+        assert dropped_call.kwargs["dropped_turns"] == 6
+        assert dropped_call.kwargs["dropped_records"] == 36
         assert "replay.turns_dropped_after_compaction" not in events
 
         stored = await store.read_session("s1")  # type: ignore[attr-defined]
@@ -1149,11 +1150,13 @@ class TestReplayDropForcesCompaction:
         assert "orchestrator.compaction_limit_reached" in events
         gap = [c for c in contents if c.startswith("[Context gap")]
         assert len(gap) == 1
-        assert "4 earlier turns (24 records" in gap[0]
+        # Dropped down to the low watermark of the budget.
+        assert "6 earlier turns (36 records" in gap[0]
         assert "not covered by any summary" in gap[0]
+        assert "request 5" not in contents
         # Order: summary, then the marker, then the visible tail.
         old_summary = next(i for i, c in enumerate(contents) if "Old summary 1." in c)
-        assert old_summary < contents.index(gap[0]) < contents.index("request 4")
+        assert old_summary < contents.index(gap[0]) < contents.index("request 6")
 
     @pytest.mark.asyncio
     async def test_no_drop_below_threshold_does_not_compact(self, tmp_path: object) -> None:
@@ -1225,7 +1228,8 @@ class TestTokenReplayBudget:
 
     @pytest.mark.asyncio
     async def test_configured_replay_token_budget_is_used(self, tmp_path: object) -> None:
-        # 150k explicit budget: 5 turns of ~28k estimated tokens fit, 7 of 12 are dropped.
+        # 150k explicit budget: 5 turns of ~28k estimated tokens fit, but over the budget
+        # replay drops down to the low watermark (112.5k): 8 of 12 are dropped.
         cfg = _case_study_config(max_compactions=1, replay_token_budget=150_000)
         orch, store = _build_real_store_orchestrator(tmp_path, cfg)
         await _seed_long_session(store, turns=12, result_chars=_HEAVY_RESULT_CHARS)
@@ -1235,12 +1239,12 @@ class TestTokenReplayBudget:
 
         gap = [c for c in contents if c.startswith("[Context gap")]
         assert len(gap) == 1
-        assert "7 earlier turns (42 records" in gap[0]
+        assert "8 earlier turns (48 records" in gap[0]
         dropped_call = next(
             c for c in mock_logger.warning.call_args_list if c.args[0] == "replay.turns_dropped"
         )
-        assert dropped_call.kwargs["dropped_turns"] == 7
-        assert dropped_call.kwargs["dropped_tokens"] > 7 * 28_000
+        assert dropped_call.kwargs["dropped_turns"] == 8
+        assert dropped_call.kwargs["dropped_tokens"] > 8 * 28_000
 
 
 class TestSummaryStalenessHeader:
