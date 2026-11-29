@@ -7,6 +7,8 @@ Implements the replay contract: reconstruct the ordered, validated subset
 of session records suitable for injecting into model context.
 """
 
+import json
+import math
 from datetime import UTC, datetime
 
 from assistant.store.models import (
@@ -26,8 +28,39 @@ _MODEL_TURN_TYPES = frozenset(
     }
 )
 
+# Characters per estimated token. Calibrated on stored sessions against the provider's
+# ``last_request_input_tokens``: history is mostly Cyrillic text plus tool results sent
+# as ``\u``-escaped JSON, ~1.8 chars/token. Plain English is ~4 chars/token, so this
+# overestimates it; the default token budget (2x ``token_threshold``) absorbs that.
+_CHARS_PER_TOKEN = 2
+# Per-record framing (role, content-block and tool_use/tool_result wrappers).
+_RECORD_OVERHEAD_TOKENS = 8
 
-def build_replay(records: list[SessionRecord], budget: int) -> list[SessionRecord]:
+
+def estimate_record_tokens(record: SessionRecord) -> int:
+    """Estimate the model-context tokens of one replayed record (chars/2 heuristic).
+
+    Counts the text that ``records_to_messages`` sends to the model: message content,
+    tool name + arguments of a tool call, the JSON-encoded result (and error) of a tool
+    result. No tokenizer is used; see ``_CHARS_PER_TOKEN``.
+    """
+    payload = record.payload
+    if record.record_type == SessionRecordType.ASSISTANT_TOOL_CALL:
+        text = f"{payload.get('tool_name', '')}{payload.get('arguments_json', '')}"
+    elif record.record_type == SessionRecordType.TOOL_RESULT:
+        result = payload.get("result")
+        error = payload.get("error")
+        text = json.dumps(result, separators=(",", ":"), default=str) if result is not None else ""
+        if error is not None:
+            text += str(error)
+    else:
+        text = str(payload.get("content") or "")
+    return math.ceil(len(text) / _CHARS_PER_TOKEN) + _RECORD_OVERHEAD_TOKENS
+
+
+def build_replay(
+    records: list[SessionRecord], budget: int, token_budget: int | None = None
+) -> list[SessionRecord]:
     """
     Reconstruct model-facing history from all session records.
 
@@ -38,7 +71,8 @@ def build_replay(records: list[SessionRecord], budget: int) -> list[SessionRecor
     - Collects only complete turns (turns with a turn_terminal record).
     - For each complete turn, strips non-model-facing record types and
       removes orphan tool_result records (no matching tool_call).
-    - Drops oldest complete turns until the total fits within budget. When it
+    - Drops oldest complete turns until the total fits within budget (records)
+      and token_budget (estimated tokens, see ``estimate_record_tokens``). When it
       drops any, a synthetic gap-marker user_message (payload key
       ``REPLAY_GAP_PAYLOAD_KEY``) is inserted between the summaries and the
       visible tail, so the omission is never silent. The marker is not counted
@@ -51,7 +85,12 @@ def build_replay(records: list[SessionRecord], budget: int) -> list[SessionRecor
         budget: Maximum number of records to return, plus the gap marker when
                 turns are dropped. The session-scoped system_message counts
                 against this budget. When exceeded, the oldest complete turns
-                are dropped first.
+                are dropped first. With ``token_budget`` set, this is meant as a
+                high safety cap, not the normal limiter.
+        token_budget: Maximum estimated tokens of the replay (``None``: no token
+                limit). The system message and the compaction summaries always
+                count against it but are never dropped for it; when exceeded, the
+                oldest complete turns are dropped first.
 
     Returns:
         Ordered list of records ready for model context injection.
@@ -80,18 +119,37 @@ def build_replay(records: list[SessionRecord], budget: int) -> list[SessionRecor
             result.append(summary)
             remaining_budget -= 1
 
+    # Summaries and the system message are always kept under the token budget.
+    remaining_tokens = None if token_budget is None else token_budget - _estimate_tokens(result)
+    slot_tokens = [_estimate_tokens(s) for s in turn_slots]
+    turn_records = sum(len(s) for s in turn_slots)
+    turn_tokens = sum(slot_tokens)
+
     dropped: list[list[SessionRecord]] = []
-    while sum(len(s) for s in turn_slots) > remaining_budget and turn_slots:
-        dropped.append(turn_slots.pop(0))
+    dropped_tokens = 0
+    while turn_slots and (
+        turn_records > remaining_budget
+        or (remaining_tokens is not None and turn_tokens > remaining_tokens)
+    ):
+        slot = turn_slots.pop(0)
+        tokens = slot_tokens.pop(0)
+        dropped.append(slot)
+        dropped_tokens += tokens
+        turn_records -= len(slot)
+        turn_tokens -= tokens
     if dropped and budget > 0:
-        result.append(_gap_marker(dropped))
+        result.append(_gap_marker(dropped, dropped_tokens))
 
     for slot in turn_slots:
         result.extend(slot)
     return result
 
 
-def _gap_marker(dropped: list[list[SessionRecord]]) -> SessionRecord:
+def _estimate_tokens(records: list[SessionRecord]) -> int:
+    return sum(estimate_record_tokens(r) for r in records)
+
+
+def _gap_marker(dropped: list[list[SessionRecord]], dropped_tokens: int) -> SessionRecord:
     """Build the synthetic user_message that marks omitted (unsummarized) turns."""
     first = dropped[0][0]
     last = dropped[-1][-1]
@@ -118,6 +176,7 @@ def _gap_marker(dropped: list[list[SessionRecord]]) -> SessionRecord:
             REPLAY_GAP_PAYLOAD_KEY: {
                 "dropped_turns": dropped_turns,
                 "dropped_records": dropped_records,
+                "dropped_tokens": dropped_tokens,
             },
         },
     )

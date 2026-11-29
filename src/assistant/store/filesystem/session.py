@@ -246,14 +246,16 @@ class FilesystemSessionStore(SessionStoreInterface):
         ]
         return [*records, *carried]
 
-    async def replay_for_turn(self, session_id: str, budget: int) -> list[SessionRecord]:
+    async def replay_for_turn(
+        self, session_id: str, budget: int, token_budget: int | None = None
+    ) -> list[SessionRecord]:
         """
         Reconstruct model-facing history for the given session.
 
         Delegates to build_replay() with all persisted records.
         """
         records = await self.read_session(session_id)
-        return build_replay(records, budget)
+        return build_replay(records, budget, token_budget)
 
     async def get_session_metadata(self, session_id: str) -> dict[str, Any] | None:
         """Get metadata about a session (record count, last activity, etc)."""

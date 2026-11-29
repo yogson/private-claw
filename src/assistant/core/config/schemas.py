@@ -418,6 +418,15 @@ class CompactionConfig(BaseModel):
     min_turns_before_compact: int = Field(default=5, ge=2)
     max_compactions: int = Field(default=3, ge=1)
     keep_recent_turns: int = Field(default=5, ge=0)
+    replay_token_budget: int | None = Field(
+        default=None,
+        description=(
+            "Max estimated tokens of replayed session history (summaries always "
+            "included); older turns beyond it are dropped and force a compaction. "
+            "Empty: 2 x token_threshold. Must be >= token_threshold, so compaction "
+            "by threshold fires before replay drops turns."
+        ),
+    )
     compaction_prompt: str = Field(
         default="",
         description=(
@@ -425,6 +434,22 @@ class CompactionConfig(BaseModel):
             "When empty the built-in default prompt is used."
         ),
     )
+
+    @model_validator(mode="after")
+    def _replay_budget_not_below_threshold(self) -> "CompactionConfig":
+        if self.replay_token_budget is not None and self.replay_token_budget < self.token_threshold:
+            raise ValueError(
+                f"replay_token_budget ({self.replay_token_budget}) must be >= "
+                f"token_threshold ({self.token_threshold})"
+            )
+        return self
+
+    @property
+    def effective_replay_token_budget(self) -> int:
+        """Replay token budget in effect: the configured value, else 2 x token_threshold."""
+        if self.replay_token_budget is not None:
+            return self.replay_token_budget
+        return 2 * self.token_threshold
 
 
 class RecapConfig(BaseModel):
