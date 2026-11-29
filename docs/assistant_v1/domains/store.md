@@ -103,15 +103,15 @@ Invariants:
 
 ### Replay Contract
 
-`replay_for_turn(session_id, budget)` reconstructs model-facing history:
+`replay_for_turn(session_id, budget, token_budget=None)` reconstructs model-facing history:
 - include newest applicable `system_message` policy scope;
 - include ordered `user_message`, `assistant_message`, `assistant_tool_call`, `tool_result`;
 - include only turns with terminal record when available;
 - for interrupted turns:
   - either synthesize terminal closure (`turn_terminal=status=interrupted`) during recovery,
   - or exclude incomplete suffix from model-facing replay until repaired.
-- enforce context budget by dropping oldest complete turns first;
-- when turns are dropped, insert a synthetic gap-marker `user_message` (payload key `replay_gap` with dropped turn/record counts) between the compaction summaries and the visible tail; the orchestrator uses it to force compaction of the dropped (never summarized) turns before the turn.
+- enforce context budget by dropping oldest complete turns first: `budget` caps the record count, `token_budget` caps the estimated tokens (model-facing chars / 2 + 8 per record); compaction summaries and the system message are never dropped for the token budget. The orchestrator replays with `compaction.replay_token_budget` (empty = 2 x `token_threshold`) and a 5000-record safety cap;
+- when turns are dropped, insert a synthetic gap-marker `user_message` (payload key `replay_gap` with dropped turn/record/estimated-token counts) between the compaction summaries and the visible tail; the orchestrator uses it to force compaction of the dropped (never summarized) turns before the turn.
 
 Replay correctness guarantees:
 - no orphan `tool_result` without matching `assistant_tool_call`;
