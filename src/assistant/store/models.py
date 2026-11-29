@@ -24,6 +24,11 @@ class SessionRecordType(StrEnum):
     COMPACTION_SUMMARY = "compaction_summary"
 
 
+# Payload key of the synthetic user_message that replay inserts where it omitted complete
+# turns (value: {"dropped_turns": int, "dropped_records": int}). Never persisted.
+REPLAY_GAP_PAYLOAD_KEY = "replay_gap"
+
+
 class TurnTerminalStatus(StrEnum):
     """Terminal status values for turn completion."""
 

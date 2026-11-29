@@ -83,6 +83,7 @@ from assistant.observability.correlation import (
 from assistant.store.idempotency.service import IngressIdempotencyService
 from assistant.store.interfaces import LockAcquisitionError, StoreFacadeInterface
 from assistant.store.models import (
+    REPLAY_GAP_PAYLOAD_KEY,
     SessionRecord,
     SessionRecordType,
     SystemMessageScope,
@@ -125,6 +126,37 @@ _DELEGATION_PENDING_QUESTION_HINT = (
 )
 _DELEGATION_NON_TERMINAL_STATUSES = (TaskStatus.PENDING.value, TaskStatus.RUNNING.value)
 _DELEGATION_STATUS_LOG_TAIL_LINES = 10
+
+
+def _as_utc(ts: datetime) -> datetime:
+    """Aware UTC datetime; naive timestamps are taken as UTC."""
+    return ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts.astimezone(UTC)
+
+
+def _fmt_utc(ts: datetime) -> str:
+    return _as_utc(ts).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def summary_staleness_header(written_at: datetime, covers_until: datetime) -> str:
+    """Harness-written first line of a compaction summary: when it was written and how
+    recent the history it covers is, so the model treats it as a dated snapshot."""
+    return (
+        f"[Session summary, written {_fmt_utc(written_at)}, covers history up to "
+        f"{_fmt_utc(covers_until)}; facts may be outdated - verify external state "
+        "(GitHub PRs/issues, tasks) before acting on it]"
+    )
+
+
+def _replay_gap(records: list[SessionRecord]) -> dict[str, int] | None:
+    """Return the drop stats of the replay's gap marker, or None if replay dropped nothing."""
+    for record in records:
+        gap = record.payload.get(REPLAY_GAP_PAYLOAD_KEY)
+        if record.record_type == SessionRecordType.USER_MESSAGE and isinstance(gap, dict):
+            return {
+                "dropped_turns": int(gap.get("dropped_turns", 0)),
+                "dropped_records": int(gap.get("dropped_records", 0)),
+            }
+    return None
 
 
 def _with_still_running_hint(payload: dict[str, Any]) -> dict[str, Any]:
@@ -832,9 +864,31 @@ class Orchestrator:
                 if await self._reconcile_pending_confirmations(session_id, records):
                     records = await self._store.sessions.replay_for_turn(session_id, _REPLAY_BUDGET)
 
-                # Check if compaction is needed before building messages.
-                compact_records = await self._should_compact_session(session_id)
+                # Check if compaction is needed before building messages. Replay
+                # dropping complete turns forces it: the dropped turns are in no
+                # summary, and the replay-truncated context never reaches the token
+                # threshold, so without this they would never be summarized.
+                gap = _replay_gap(records)
+                if gap is not None:
+                    logger.warning(
+                        "replay.turns_dropped",
+                        session_id=session_id,
+                        trace_id=trace_id,
+                        dropped_turns=gap["dropped_turns"],
+                        dropped_records=gap["dropped_records"],
+                    )
+                compact_records = await self._should_compact_session(
+                    session_id, force=gap is not None
+                )
                 if compact_records is not None:
+                    if gap is not None:
+                        logger.info(
+                            "orchestrator.compaction_forced_by_replay_drop",
+                            session_id=session_id,
+                            trace_id=trace_id,
+                            dropped_turns=gap["dropped_turns"],
+                            dropped_records=gap["dropped_records"],
+                        )
                     compacted = await self._compact_session(
                         session_id, event.trace_id, event.user_id, records=compact_records
                     )
@@ -842,6 +896,18 @@ class Orchestrator:
                         with suppress(Exception):
                             await compaction_notifier()
                     records = await self._store.sessions.replay_for_turn(session_id, _REPLAY_BUDGET)
+                    remaining_gap = _replay_gap(records)
+                    if remaining_gap is not None:
+                        # Compaction was skipped (limit reached, summarizer failed) or the
+                        # kept-recent window alone exceeds the budget: the replay's gap
+                        # marker tells the model.
+                        logger.warning(
+                            "replay.turns_dropped_after_compaction",
+                            session_id=session_id,
+                            trace_id=trace_id,
+                            dropped_turns=remaining_gap["dropped_turns"],
+                            dropped_records=remaining_gap["dropped_records"],
+                        )
 
                 messages = records_to_messages(records)
 
@@ -1127,8 +1193,13 @@ class Orchestrator:
         records = await self._store.sessions.read_session(session_id)
         return await self._recap_service.recap(records, trace_id)
 
-    async def _should_compact_session(self, session_id: str) -> list[SessionRecord] | None:
+    async def _should_compact_session(
+        self, session_id: str, *, force: bool = False
+    ) -> list[SessionRecord] | None:
         """Check whether the session needs compaction based on token usage and turn count.
+
+        ``force`` skips the token threshold (used when replay drops unsummarized
+        turns); the turn-count requirement still applies.
 
         Returns the loaded session records when compaction is needed, or ``None`` otherwise.
         This avoids a redundant ``read_session`` call inside ``_compact_session``.
@@ -1136,11 +1207,12 @@ class Orchestrator:
         if not self._compaction_config.enabled or self._compaction_service is None:
             return None
         records = await self._store.sessions.read_session(session_id)
-        total_tokens = await calculate_session_total_tokens(
-            self._store.sessions, session_id, records=records
-        )
-        if total_tokens < self._compaction_config.token_threshold:
-            return None
+        if not force:
+            total_tokens = await calculate_session_total_tokens(
+                self._store.sessions, session_id, records=records
+            )
+            if total_tokens < self._compaction_config.token_threshold:
+                return None
         # Need enough turns to both summarize AND keep verbatim. Otherwise
         # the kept-window swallows everything and compaction is a no-op.
         # Synthetic confirmation-resolution turns are not conversation turns.
@@ -1243,8 +1315,10 @@ class Orchestrator:
             )
             return False
 
-        # Build new summary record.
+        # Build new summary record. The harness, not the summarizer, writes the
+        # staleness header: replayed summaries otherwise read as current facts.
         now = datetime.now(UTC)
+        covers_until = max(_as_utc(r.timestamp) for r in records_to_summarize)
         compaction_pass = len(previous_summaries) + 1
         new_summary_record = SessionRecord(
             session_id=session_id,
@@ -1256,10 +1330,13 @@ class Orchestrator:
             payload={
                 "message_id": f"summary-{uuid.uuid4().hex[:8]}",
                 "content": (
+                    f"{summary_staleness_header(now, covers_until)}\n"
                     f"[System Context Summary]\n"
                     f"[Session Compacted - Pass {compaction_pass}]\n\n{summary}"
                 ),
                 "scope": SystemMessageScope.SESSION.value,
+                "written_at": now.isoformat(),
+                "covers_until": covers_until.isoformat(),
             },
         )
 

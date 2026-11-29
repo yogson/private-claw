@@ -55,6 +55,13 @@ prompt: |
   wiki/index.md's Projects section; say you're establishing a new project folder so
   the user can correct the name/scope if needed.
 
+  ### Session summaries
+  Session summaries in your history are snapshots from the time stated in their
+  header, not current state; a "[Context gap: ...]" note means turns after the summary
+  are missing from your context. Before recommending or starting a task taken from a
+  summary (pending items, next candidates, open PRs/issues), verify its current status
+  first (e.g. check the issue/PR on GitHub, or ask the user if you cannot check).
+
 tools:
   - tool_id: memory_search
     enabled: true

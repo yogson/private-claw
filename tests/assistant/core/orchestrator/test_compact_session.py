@@ -1,6 +1,7 @@
 """Orchestrator-level tests for _compact_session and _should_compact_session."""
 
 from datetime import UTC, datetime
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -674,7 +675,7 @@ class TestKeepRecentTurns:
         )
 
         assert result is False
-        orch._compaction_service.summarize.assert_not_awaited()  # noqa: SLF001
+        _summarizer(orch).assert_not_awaited()
         orch._store.sessions.replace_session.assert_not_called()  # noqa: SLF001
 
     @pytest.mark.asyncio
@@ -912,3 +913,276 @@ class TestManualCompactSession:
 
         assert await orch.compact_session("s1", "trace-1", "u1") is False
         orch._store.sessions.replace_session.assert_not_awaited()  # noqa: SLF001
+
+
+# ---------------------------------------------------------------------------
+# Replay drops unsummarized turns -> forced compaction, gap marker, staleness header
+# (case study tg:239146894:f3c31ed2e1f7: context kept under the token threshold by
+# the 50-record replay window, so dropped turns were never summarized)
+# ---------------------------------------------------------------------------
+
+_T0 = datetime(2026, 11, 27, 9, 0, tzinfo=UTC)
+
+
+def _tool_heavy_turn(start: int, index: int) -> list[SessionRecord]:
+    """A complete turn with two tool calls: 6 model-facing records + terminal.
+    The context it reports (80k) is well below the 120k threshold."""
+    turn_id = f"t{index}"
+    ts = _T0.replace(minute=index)
+    records = [
+        _rec(
+            sequence=start,
+            turn_id=turn_id,
+            payload={"message_id": f"u-{index}", "content": f"request {index}"},
+        )
+    ]
+    for k in range(2):
+        call_id = f"c-{index}-{k}"
+        records.append(
+            _rec(
+                sequence=start + 1 + 2 * k,
+                turn_id=turn_id,
+                record_type=SessionRecordType.ASSISTANT_TOOL_CALL,
+                payload={
+                    "message_id": f"tc-{call_id}",
+                    "tool_call_id": call_id,
+                    "tool_name": "shell_execute_readonly",
+                    "arguments_json": "{}",
+                },
+            )
+        )
+        records.append(
+            _rec(
+                sequence=start + 2 + 2 * k,
+                turn_id=turn_id,
+                record_type=SessionRecordType.TOOL_RESULT,
+                payload={
+                    "message_id": f"tr-{call_id}",
+                    "tool_call_id": call_id,
+                    "tool_name": "shell_execute_readonly",
+                    "result": {"ok": True},
+                },
+            )
+        )
+    records.append(
+        _assistant_with_usage(
+            start + 5, turn_id=turn_id, input_tokens=300_000, last_request_input_tokens=80_000
+        )
+    )
+    records.append(_terminal(start + 6, turn_id=turn_id))
+    return [r.model_copy(update={"timestamp": ts}) for r in records]
+
+
+async def _seed_long_session(store: object, turns: int, summaries: int = 1) -> None:
+    records = [_system(0)]
+    for p in range(summaries):
+        # Legacy summary: no harness header / written_at metadata.
+        records.append(
+            _compaction_summary(
+                1 + p,
+                content=f"[Session Compacted - Pass {p + 1}]\n\nOld summary {p + 1}.",
+                turn_id=f"compaction-{p}",
+            )
+        )
+    seq = 10
+    for i in range(turns):
+        records += _tool_heavy_turn(seq, i)
+        seq += 7
+    await store.append_raw(records)  # type: ignore[attr-defined]
+
+
+def _build_real_store_orchestrator(
+    tmp_path: object, cfg: CompactionConfig
+) -> tuple[Orchestrator, object]:
+    from pathlib import Path
+
+    from assistant.core.orchestrator.models import OrchestratorResult
+    from assistant.store.filesystem.session import FilesystemSessionStore
+
+    store = FilesystemSessionStore(Path(str(tmp_path)))
+    orch = _build_orchestrator([], cfg)
+    orch._store.sessions = store  # type: ignore[misc]  # noqa: SLF001
+    orch._usage_service = None  # noqa: SLF001
+    orch._detect_tool_mismatch = MagicMock(return_value=None)  # type: ignore[method-assign]  # noqa: SLF001
+    orch._run_turn_pydantic_ai = AsyncMock(  # type: ignore[method-assign]  # noqa: SLF001
+        return_value=OrchestratorResult(text="ok")
+    )
+    return orch, store
+
+
+async def _run_turn_capture(orch: Orchestrator) -> list[str]:
+    """Run one turn; return the text of every message sent to the model."""
+    with (
+        patch("assistant.core.orchestrator.service.set_trace_id"),
+        patch("assistant.core.orchestrator.service.reset_trace_id"),
+        patch(
+            "assistant.core.orchestrator.service.build_user_content_blocks",
+            new_callable=AsyncMock,
+            return_value=None,
+        ),
+        patch("assistant.core.orchestrator.service.extract_user_text", return_value="next?"),
+        patch("assistant.core.orchestrator.service.gather_attachments", return_value=[]),
+        patch("assistant.core.orchestrator.service.format_attachment_context", return_value=""),
+        patch(
+            "assistant.core.orchestrator.service.extract_raw_text_for_multimodal",
+            return_value="next?",
+        ),
+    ):
+        await orch._run_turn(_build_event())  # noqa: SLF001
+    messages = orch._run_turn_pydantic_ai.call_args.kwargs["messages"]  # type: ignore[attr-defined]  # noqa: SLF001
+    return [m.content for m in messages if m.content]
+
+
+def _summarizer(orch: Orchestrator) -> AsyncMock:
+    return cast(AsyncMock, orch._compaction_service.summarize)  # type: ignore[union-attr]  # noqa: SLF001
+
+
+def _case_study_config(**overrides: object) -> CompactionConfig:
+    values: dict[str, object] = {
+        "token_threshold": 120_000,
+        "min_turns_before_compact": 5,
+        "keep_recent_turns": 5,
+        "max_compactions": 5,
+    }
+    values.update(overrides)
+    return _make_compaction_config(**values)
+
+
+class TestReplayDropForcesCompaction:
+    @pytest.mark.asyncio
+    async def test_force_skips_token_threshold_but_not_turn_count(self) -> None:
+        cfg = _make_compaction_config(token_threshold=120_000, min_turns_before_compact=2)
+        below = [
+            _rec(sequence=0, turn_id="t1"),
+            _assistant_with_usage(1, "t1", 1_000),
+            _terminal(2, "t1"),
+            _rec(sequence=3, turn_id="t2"),
+            _assistant_with_usage(4, "t2", 1_000),
+            _terminal(5, "t2"),
+        ]
+        orch = _build_orchestrator(below, cfg)
+        assert await orch._should_compact_session("s1") is None  # noqa: SLF001
+        assert await orch._should_compact_session("s1", force=True) is not None  # noqa: SLF001
+
+        one_turn = below[:3]
+        orch = _build_orchestrator(one_turn, cfg)
+        assert await orch._should_compact_session("s1", force=True) is None  # noqa: SLF001
+
+    @pytest.mark.asyncio
+    async def test_regression_many_turns_after_summary_under_threshold_compacts(
+        self, tmp_path: object
+    ) -> None:
+        """12 complete tool-heavy turns after the last summary: replay (50 records) drops
+        the oldest ones while the context (80k) stays under the 120k threshold. The turn
+        must compact them first instead of dropping them silently."""
+        cfg = _case_study_config()
+        orch, store = _build_real_store_orchestrator(tmp_path, cfg)
+        await _seed_long_session(store, turns=12)
+        # Precondition (the bug): the token threshold alone never fires.
+        assert await orch._should_compact_session("s1") is None  # noqa: SLF001
+
+        with patch("assistant.core.orchestrator.service.logger") as mock_logger:
+            contents = await _run_turn_capture(orch)
+
+        summarize = _summarizer(orch)
+        summarize.assert_awaited_once()
+        summarized = "\n".join(str(m.content) for m in summarize.call_args.args[0])
+        # The oldest (replay-dropped) turns are covered by the new summary.
+        assert "request 0" in summarized and "request 6" in summarized
+        assert "request 7" not in summarized  # last 5 turns kept verbatim
+
+        events = [c.args[0] for c in mock_logger.warning.call_args_list]
+        assert "replay.turns_dropped" in events
+        dropped_call = next(
+            c for c in mock_logger.warning.call_args_list if c.args[0] == "replay.turns_dropped"
+        )
+        assert dropped_call.kwargs["session_id"] == "s1"
+        assert dropped_call.kwargs["dropped_turns"] == 4
+        assert dropped_call.kwargs["dropped_records"] == 24
+        assert "replay.turns_dropped_after_compaction" not in events
+
+        stored = await store.read_session("s1")  # type: ignore[attr-defined]
+        summaries = [r for r in stored if r.record_type == SessionRecordType.COMPACTION_SUMMARY]
+        assert len(summaries) == 2
+        # The model sees the new summary with the harness header, and no gap.
+        assert any(c.startswith("[Session summary, written ") for c in contents)
+        assert not any(c.startswith("[Context gap") for c in contents)
+        assert "request 7" in "\n".join(contents)
+
+    @pytest.mark.asyncio
+    async def test_limit_exhausted_does_not_compact_but_marks_gap(self, tmp_path: object) -> None:
+        cfg = _case_study_config(max_compactions=1)
+        orch, store = _build_real_store_orchestrator(tmp_path, cfg)
+        await _seed_long_session(store, turns=12, summaries=1)
+
+        with patch("assistant.core.orchestrator.service.logger") as mock_logger:
+            contents = await _run_turn_capture(orch)
+
+        _summarizer(orch).assert_not_awaited()
+        events = [c.args[0] for c in mock_logger.warning.call_args_list]
+        assert "replay.turns_dropped" in events
+        assert "orchestrator.compaction_limit_reached" in events
+        gap = [c for c in contents if c.startswith("[Context gap")]
+        assert len(gap) == 1
+        assert "4 earlier turns (24 records" in gap[0]
+        assert "not covered by any summary" in gap[0]
+        # Order: summary, then the marker, then the visible tail.
+        old_summary = next(i for i, c in enumerate(contents) if "Old summary 1." in c)
+        assert old_summary < contents.index(gap[0]) < contents.index("request 4")
+
+    @pytest.mark.asyncio
+    async def test_no_drop_below_threshold_does_not_compact(self, tmp_path: object) -> None:
+        orch, store = _build_real_store_orchestrator(tmp_path, _case_study_config())
+        await _seed_long_session(store, turns=6)  # 36 records: fits the budget
+
+        with patch("assistant.core.orchestrator.service.logger") as mock_logger:
+            contents = await _run_turn_capture(orch)
+
+        _summarizer(orch).assert_not_awaited()
+        events = [c.args[0] for c in mock_logger.warning.call_args_list]
+        assert "replay.turns_dropped" not in events
+        assert not any(c.startswith("[Context gap") for c in contents)
+
+
+class TestSummaryStalenessHeader:
+    @pytest.mark.asyncio
+    async def test_new_summary_has_harness_header_and_metadata(self) -> None:
+        early = datetime(2026, 11, 27, 8, 0, tzinfo=UTC)
+        last_ts = datetime(2026, 11, 27, 9, 15, tzinfo=UTC)
+        records = [
+            _rec(sequence=0, turn_id="t1"),
+            _assistant_with_usage(1, turn_id="t1"),
+            _terminal(2, turn_id="t1"),
+            _rec(sequence=3, turn_id="t2"),
+            _assistant_with_usage(4, turn_id="t2"),
+            _terminal(5, turn_id="t2"),
+        ]
+        # The newest summarized record is not the last one by sequence.
+        records = [
+            r.model_copy(update={"timestamp": last_ts if r.sequence == 4 else early})
+            for r in records
+        ]
+        orch = _build_orchestrator(records)
+        written = datetime(2026, 11, 27, 9, 32, 44, tzinfo=UTC)
+
+        with patch("assistant.core.orchestrator.service.datetime") as mock_dt:
+            mock_dt.now.return_value = written
+            assert await orch._compact_session("s1", "trace-1", None, records=records)  # noqa: SLF001
+
+        replace = cast(AsyncMock, orch._store.sessions.replace_session)  # noqa: SLF001
+        restored = replace.call_args[0][1]
+        summary = next(r for r in restored if r.record_type == SessionRecordType.COMPACTION_SUMMARY)
+        content = summary.payload["content"]
+        assert content.startswith(
+            "[Session summary, written 2026-11-27 09:32 UTC, covers history up to "
+            "2026-11-27 09:15 UTC; facts may be outdated - verify external state"
+        )
+        assert "[Session Compacted - Pass 1]" in content
+        assert content.endswith("Summary of conversation.")
+        assert summary.payload["written_at"] == written.isoformat()
+        assert summary.payload["covers_until"] == last_ts.isoformat()
+
+    def test_legacy_summary_without_metadata_replays_unchanged(self) -> None:
+        legacy = _compaction_summary(0, content="[Session Compacted - Pass 1]\n\nOld.")
+        messages = records_to_messages([legacy])
+        assert [m.content for m in messages] == ["[Session Compacted - Pass 1]\n\nOld."]

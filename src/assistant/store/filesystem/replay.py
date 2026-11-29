@@ -7,7 +7,14 @@ Implements the replay contract: reconstruct the ordered, validated subset
 of session records suitable for injecting into model context.
 """
 
-from assistant.store.models import SessionRecord, SessionRecordType, SystemMessageScope
+from datetime import UTC, datetime
+
+from assistant.store.models import (
+    REPLAY_GAP_PAYLOAD_KEY,
+    SessionRecord,
+    SessionRecordType,
+    SystemMessageScope,
+)
 
 _MODEL_TURN_TYPES = frozenset(
     {
@@ -31,13 +38,20 @@ def build_replay(records: list[SessionRecord], budget: int) -> list[SessionRecor
     - Collects only complete turns (turns with a turn_terminal record).
     - For each complete turn, strips non-model-facing record types and
       removes orphan tool_result records (no matching tool_call).
-    - Drops oldest complete turns until the total fits within budget.
+    - Drops oldest complete turns until the total fits within budget. When it
+      drops any, a synthetic gap-marker user_message (payload key
+      ``REPLAY_GAP_PAYLOAD_KEY``) is inserted between the summaries and the
+      visible tail, so the omission is never silent. The marker is not counted
+      against the budget (it never evicts a turn); a zero budget gets no
+      marker. Dropped turns are never covered by a summary: compaction
+      removes the records it summarizes from the session.
 
     Args:
         records: All session records (any order; sorted internally by sequence).
-        budget: Maximum number of records to return. The session-scoped
-                system_message counts against this budget. When exceeded,
-                the oldest complete turns are dropped first.
+        budget: Maximum number of records to return, plus the gap marker when
+                turns are dropped. The session-scoped system_message counts
+                against this budget. When exceeded, the oldest complete turns
+                are dropped first.
 
     Returns:
         Ordered list of records ready for model context injection.
@@ -66,12 +80,52 @@ def build_replay(records: list[SessionRecord], budget: int) -> list[SessionRecor
             result.append(summary)
             remaining_budget -= 1
 
+    dropped: list[list[SessionRecord]] = []
     while sum(len(s) for s in turn_slots) > remaining_budget and turn_slots:
-        turn_slots.pop(0)
+        dropped.append(turn_slots.pop(0))
+    if dropped and budget > 0:
+        result.append(_gap_marker(dropped))
 
     for slot in turn_slots:
         result.extend(slot)
     return result
+
+
+def _gap_marker(dropped: list[list[SessionRecord]]) -> SessionRecord:
+    """Build the synthetic user_message that marks omitted (unsummarized) turns."""
+    first = dropped[0][0]
+    last = dropped[-1][-1]
+    dropped_turns = len(dropped)
+    dropped_records = sum(len(slot) for slot in dropped)
+    content = (
+        f"[Context gap: {dropped_turns} earlier turns ({dropped_records} records, "
+        f"{_fmt_utc(first.timestamp)} to {_fmt_utc(last.timestamp)}) are omitted from "
+        "this context and are not covered by any summary. Decisions and results from "
+        "them are not visible here; verify current state before relying on older context.]"
+    )
+    return SessionRecord(
+        session_id=last.session_id,
+        # The last dropped record is not in the replay, so its sequence is free and
+        # keeps the marker ordered between the summaries and the visible tail.
+        sequence=last.sequence,
+        event_id=f"replay-gap-{last.sequence}",
+        turn_id=f"replay-gap-{last.sequence}",
+        timestamp=last.timestamp,
+        record_type=SessionRecordType.USER_MESSAGE,
+        payload={
+            "message_id": f"replay-gap-{last.sequence}",
+            "content": content,
+            REPLAY_GAP_PAYLOAD_KEY: {
+                "dropped_turns": dropped_turns,
+                "dropped_records": dropped_records,
+            },
+        },
+    )
+
+
+def _fmt_utc(ts: datetime) -> str:
+    ts = ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts.astimezone(UTC)
+    return ts.strftime("%Y-%m-%d %H:%M UTC")
 
 
 def _collect_compaction_summaries(

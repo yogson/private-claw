@@ -7,6 +7,8 @@ Uses a cheaper LLM (claude-haiku-4-5 by default) to summarize chat history
 when session token usage exceeds a configurable threshold.
 """
 
+from datetime import UTC, datetime
+
 import structlog
 from pydantic_ai import Agent
 
@@ -43,12 +45,16 @@ class ChatCompactionService:
         self,
         messages: list[LLMMessage],
         trace_id: str,
+        now: datetime | None = None,
     ) -> str:
         """Generate a summary from message history.
 
         Args:
             messages: The full LLM message history to summarize.
             trace_id: Correlation ID for observability.
+            now: Current time (defaults to now, UTC). Given to the summarizer so it
+                does not guess "today"; it is sent with the input, not the system
+                prompt, so it also applies to a custom ``compaction_prompt``.
 
         Returns:
             A concise summary string suitable for injection as compaction context.
@@ -60,7 +66,13 @@ class ChatCompactionService:
             message_count=len(messages),
             input_chars=len(formatted),
         )
-        result = await self._agent.run(formatted, model_settings={"max_tokens": self._max_tokens})
+        current = (now or datetime.now(UTC)).astimezone(UTC)
+        prompt = (
+            f"[Current date and time: {current.strftime('%Y-%m-%d %H:%M')} UTC. "
+            "Use it for any date you mention; do not guess the date.]\n\n"
+            f"{formatted}"
+        )
+        result = await self._agent.run(prompt, model_settings={"max_tokens": self._max_tokens})
         summary = result.output
         logger.info(
             "compaction.summarize_complete",

@@ -110,7 +110,8 @@ Invariants:
 - for interrupted turns:
   - either synthesize terminal closure (`turn_terminal=status=interrupted`) during recovery,
   - or exclude incomplete suffix from model-facing replay until repaired.
-- enforce context budget by dropping oldest complete turns first.
+- enforce context budget by dropping oldest complete turns first;
+- when turns are dropped, insert a synthetic gap-marker `user_message` (payload key `replay_gap` with dropped turn/record counts) between the compaction summaries and the visible tail; the orchestrator uses it to force compaction of the dropped (never summarized) turns before the turn.
 
 Replay correctness guarantees:
 - no orphan `tool_result` without matching `assistant_tool_call`;
