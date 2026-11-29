@@ -105,7 +105,10 @@ logger = structlog.get_logger(__name__)
 # MCP tool names from before whole-server toolsets; they still appear in stored history.
 _LEGACY_MCP_TOOL_PREFIXES = ("cap_mcp_", "cap.mcp.")
 
-_REPLAY_BUDGET = 50
+# Replay is limited by ``compaction.replay_token_budget`` (estimated tokens). The record
+# count is only a safety cap: tool-heavy turns are ~15 records each, so a record cap near
+# the old 50 cut the replay long before the token threshold could trigger compaction.
+_REPLAY_RECORD_CAP = 5000
 _SYSTEM_REMINDER = (
     "[System reminder: Follow your delegation instructions. "
     "Delegate all coding tasks (develop, review, test, debug) to sub-agents. "
@@ -155,6 +158,7 @@ def _replay_gap(records: list[SessionRecord]) -> dict[str, int] | None:
             return {
                 "dropped_turns": int(gap.get("dropped_turns", 0)),
                 "dropped_records": int(gap.get("dropped_records", 0)),
+                "dropped_tokens": int(gap.get("dropped_tokens", 0)),
             }
     return None
 
@@ -860,9 +864,9 @@ class Orchestrator:
         try:
             with self._session_traces.session_trace(session_id, turn_id):
                 await self._expire_due_confirmations(session_id)
-                records = await self._store.sessions.replay_for_turn(session_id, _REPLAY_BUDGET)
+                records = await self._replay(session_id)
                 if await self._reconcile_pending_confirmations(session_id, records):
-                    records = await self._store.sessions.replay_for_turn(session_id, _REPLAY_BUDGET)
+                    records = await self._replay(session_id)
 
                 # Check if compaction is needed before building messages. Replay
                 # dropping complete turns forces it: the dropped turns are in no
@@ -876,6 +880,7 @@ class Orchestrator:
                         trace_id=trace_id,
                         dropped_turns=gap["dropped_turns"],
                         dropped_records=gap["dropped_records"],
+                        dropped_tokens=gap["dropped_tokens"],
                     )
                 compact_records = await self._should_compact_session(
                     session_id, force=gap is not None
@@ -895,7 +900,7 @@ class Orchestrator:
                     if compacted and compaction_notifier is not None:
                         with suppress(Exception):
                             await compaction_notifier()
-                    records = await self._store.sessions.replay_for_turn(session_id, _REPLAY_BUDGET)
+                    records = await self._replay(session_id)
                     remaining_gap = _replay_gap(records)
                     if remaining_gap is not None:
                         # Compaction was skipped (limit reached, summarizer failed) or the
@@ -907,6 +912,7 @@ class Orchestrator:
                             trace_id=trace_id,
                             dropped_turns=remaining_gap["dropped_turns"],
                             dropped_records=remaining_gap["dropped_records"],
+                            dropped_tokens=remaining_gap["dropped_tokens"],
                         )
 
                 messages = records_to_messages(records)
@@ -1192,6 +1198,14 @@ class Orchestrator:
             return None
         records = await self._store.sessions.read_session(session_id)
         return await self._recap_service.recap(records, trace_id)
+
+    async def _replay(self, session_id: str) -> list[SessionRecord]:
+        """Replay the session's model-facing history within the replay token budget."""
+        return await self._store.sessions.replay_for_turn(
+            session_id,
+            _REPLAY_RECORD_CAP,
+            token_budget=self._compaction_config.effective_replay_token_budget,
+        )
 
     async def _should_compact_session(
         self, session_id: str, *, force: bool = False

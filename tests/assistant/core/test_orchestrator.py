@@ -1212,7 +1212,9 @@ class TestOrchestratorExecuteTurn:
         assert stale is not None
         now[0] += timedelta(minutes=5)
 
-        async def _replay(session_id: str, budget: int) -> list[SessionRecord]:
+        async def _replay(
+            session_id: str, budget: int, token_budget: int | None = None
+        ) -> list[SessionRecord]:
             order.append("replay")
             return []
 

@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import yaml
 
 from assistant.core.config.schemas import CompactionConfig
 from assistant.core.orchestrator.compaction import SUMMARIZER_PROMPT, ChatCompactionService
@@ -141,6 +142,48 @@ class TestCompactionConfig:
     def test_token_threshold_minimum(self) -> None:
         with pytest.raises(ValueError):
             CompactionConfig(token_threshold=5_000)  # below minimum 10_000
+
+    def test_replay_token_budget_defaults_to_twice_threshold(self) -> None:
+        cfg = CompactionConfig(token_threshold=120_000)
+        assert cfg.replay_token_budget is None
+        assert cfg.effective_replay_token_budget == 240_000
+
+    def test_replay_token_budget_explicit_value(self) -> None:
+        cfg = CompactionConfig(token_threshold=120_000, replay_token_budget=500_000)
+        assert cfg.effective_replay_token_budget == 500_000
+
+    def test_replay_token_budget_below_threshold_rejected(self) -> None:
+        # Below the threshold, replay would drop turns before compaction could trigger.
+        with pytest.raises(ValueError, match="replay_token_budget"):
+            CompactionConfig(token_threshold=120_000, replay_token_budget=100_000)
+
+    def test_replay_token_budget_default_capped_at_ceiling(self) -> None:
+        cfg = CompactionConfig(token_threshold=400_000)
+        assert cfg.replay_token_budget is None
+        assert cfg.effective_replay_token_budget == 600_000
+
+    def test_replay_token_budget_above_ceiling_rejected(self) -> None:
+        with pytest.raises(ValueError, match="replay_token_budget"):
+            CompactionConfig(token_threshold=120_000, replay_token_budget=600_001)
+
+    def test_replay_token_budget_at_ceiling_accepted(self) -> None:
+        cfg = CompactionConfig(token_threshold=120_000, replay_token_budget=600_000)
+        assert cfg.effective_replay_token_budget == 600_000
+
+    def test_token_threshold_above_ceiling_rejected(self) -> None:
+        with pytest.raises(ValueError, match="token_threshold"):
+            CompactionConfig(token_threshold=600_001)
+
+    def test_config_without_replay_budget_key_still_loads(self) -> None:
+        cfg = CompactionConfig.model_validate({"enabled": True, "token_threshold": 60_000})
+        assert cfg.replay_token_budget is None
+        assert cfg.effective_replay_token_budget == 120_000
+
+    def test_shipped_compaction_yaml_uses_derived_replay_budget(self) -> None:
+        path = Path(__file__).parents[3] / "config" / "compaction.yaml"
+        cfg = CompactionConfig.model_validate(yaml.safe_load(path.read_text()))
+        assert cfg.replay_token_budget is None
+        assert cfg.effective_replay_token_budget == 2 * cfg.token_threshold
 
     def test_custom_compaction_prompt(self) -> None:
         """compaction_prompt is stored as-is when provided."""

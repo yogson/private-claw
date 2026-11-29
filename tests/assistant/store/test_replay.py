@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from assistant.store.filesystem.replay import build_replay
+from assistant.store.filesystem.replay import build_replay, estimate_record_tokens
 from assistant.store.filesystem.session import FilesystemSessionStore
 from assistant.store.models import (
     REPLAY_GAP_PAYLOAD_KEY,
@@ -408,7 +408,12 @@ def test_gap_marker_inserted_between_summaries_and_tail_when_turns_dropped() -> 
     gap = gaps[0]
     assert result.index(gap) == 2  # right after system message and summaries
     assert gap.record_type == SessionRecordType.USER_MESSAGE
-    assert gap.payload[REPLAY_GAP_PAYLOAD_KEY] == {"dropped_turns": 4, "dropped_records": 8}
+    # Each dropped turn: "test" (2 + 8 overhead) + "answer" (3 + 8) = 21 estimated tokens.
+    assert gap.payload[REPLAY_GAP_PAYLOAD_KEY] == {
+        "dropped_turns": 4,
+        "dropped_records": 8,
+        "dropped_tokens": 84,
+    }
     content = gap.payload["content"]
     assert "4 earlier turns (8 records" in content
     assert "not covered by any summary" in content
@@ -422,3 +427,151 @@ def test_no_gap_marker_when_nothing_dropped() -> None:
     records = [_summary(0)] + _turn(1, "t1", base) + _turn(4, "t2", base)
     result = build_replay(records, budget=50)
     assert not any(REPLAY_GAP_PAYLOAD_KEY in r.payload for r in result)
+
+
+# ---------------------------------------------------------------------------
+# Token budget: replay is limited by estimated tokens, not by record count
+# ---------------------------------------------------------------------------
+
+
+def _tool_turn(start: int, turn_id: str, result_chars: int = 0) -> list[SessionRecord]:
+    """A complete turn with 4 tool calls: 10 model-facing records + terminal."""
+    records = [
+        _rec(
+            sequence=start,
+            turn_id=turn_id,
+            payload={"message_id": f"u-{start}", "content": f"request {turn_id}"},
+        )
+    ]
+    seq = start + 1
+    for k in range(4):
+        call_id = f"{turn_id}-c{k}"
+        records.append(
+            _rec(
+                sequence=seq,
+                turn_id=turn_id,
+                record_type=SessionRecordType.ASSISTANT_TOOL_CALL,
+                payload={"tool_call_id": call_id, "tool_name": "read", "arguments_json": "{}"},
+            )
+        )
+        records.append(
+            _rec(
+                sequence=seq + 1,
+                turn_id=turn_id,
+                record_type=SessionRecordType.TOOL_RESULT,
+                payload={
+                    "tool_call_id": call_id,
+                    "tool_name": "read",
+                    "result": {"out": "x" * result_chars},
+                },
+            )
+        )
+        seq += 2
+    records.append(
+        _rec(
+            sequence=seq,
+            turn_id=turn_id,
+            record_type=SessionRecordType.ASSISTANT_MESSAGE,
+            payload={"message_id": f"a-{start}", "content": "done"},
+        )
+    )
+    records.append(_terminal(sequence=seq + 1, turn_id=turn_id))
+    return records
+
+
+def _tool_session(turns: int, result_chars: int = 0) -> list[SessionRecord]:
+    records = [_system(0), _summary(1)]
+    for i in range(turns):
+        records += _tool_turn(10 + 20 * i, f"turn{i}", result_chars)
+    return records
+
+
+def _visible_turns(result: list[SessionRecord]) -> list[str]:
+    seen: list[str] = []
+    for r in result:
+        if r.turn_id.startswith("turn") and r.turn_id not in seen:
+            seen.append(r.turn_id)
+    return seen
+
+
+def test_estimate_record_tokens_counts_model_facing_text() -> None:
+    user = _rec(payload={"message_id": "m", "content": "я" * 100})
+    assert estimate_record_tokens(user) == 50 + 8  # chars / 2 + per-record overhead
+    call = _rec(
+        record_type=SessionRecordType.ASSISTANT_TOOL_CALL,
+        payload={"tool_call_id": "c", "tool_name": "abcd", "arguments_json": '{"q":"xy"}'},
+    )
+    assert estimate_record_tokens(call) == 7 + 8  # "abcd" + '{"q":"xy"}' = 14 chars
+    result = _rec(
+        record_type=SessionRecordType.TOOL_RESULT,
+        payload={"tool_call_id": "c", "tool_name": "abcd", "result": {"out": "x" * 990}},
+    )
+    # Sent as compact JSON: {"out":"xxx..."} = 1000 chars.
+    assert estimate_record_tokens(result) == 500 + 8
+    error = _rec(
+        record_type=SessionRecordType.TOOL_RESULT,
+        payload={"tool_call_id": "c", "tool_name": "abcd", "result": None, "error": "boom"},
+    )
+    assert estimate_record_tokens(error) == 2 + 8
+
+
+def test_tool_heavy_turns_beyond_50_records_replay_within_token_budget() -> None:
+    # 10 turns x 10 model-facing records = 100 records, a few thousand tokens.
+    records = _tool_session(turns=10)
+    result = build_replay(records, budget=5000, token_budget=200_000)
+    assert len(result) > 50
+    assert _visible_turns(result) == [f"turn{i}" for i in range(10)]
+    assert not any(REPLAY_GAP_PAYLOAD_KEY in r.payload for r in result)
+
+
+def test_token_budget_drops_oldest_turns_by_estimated_tokens() -> None:
+    # 4 results x 10k chars: ~20k estimated tokens per turn; 5 turns fit 110k.
+    records = _tool_session(turns=8, result_chars=10_000)
+    per_turn = sum(estimate_record_tokens(r) for r in _tool_turn(10, "turn0", 10_000))
+    assert 20_000 < per_turn < 22_000
+    result = build_replay(records, budget=5000, token_budget=110_000)
+
+    assert _visible_turns(result) == ["turn3", "turn4", "turn5", "turn6", "turn7"]
+    gap = next(r for r in result if REPLAY_GAP_PAYLOAD_KEY in r.payload)
+    stats = gap.payload[REPLAY_GAP_PAYLOAD_KEY]
+    assert stats["dropped_turns"] == 3
+    assert stats["dropped_records"] == 30
+    assert stats["dropped_tokens"] > 3 * 20_000
+    # Order: system, summary, gap marker, visible tail.
+    assert result[0].record_type == SessionRecordType.SYSTEM_MESSAGE
+    assert result[1].record_type == SessionRecordType.COMPACTION_SUMMARY
+    assert result[2] is gap
+    kept_tokens = sum(estimate_record_tokens(r) for r in result if r is not gap)
+    assert kept_tokens <= 110_000
+
+
+def test_token_budget_never_drops_summaries() -> None:
+    big_summary = _rec(
+        sequence=1,
+        turn_id="compaction-1",
+        record_type=SessionRecordType.COMPACTION_SUMMARY,
+        payload={"message_id": "sum-1", "content": "s" * 40_000, "scope": "session"},
+    )
+    records = [_system(0), big_summary] + _tool_turn(10, "turn0") + _tool_turn(30, "turn1")
+    # The summary alone (~20k tokens) exceeds the budget: it stays, the turns go.
+    result = build_replay(records, budget=5000, token_budget=10_000)
+    assert result[0].record_type == SessionRecordType.SYSTEM_MESSAGE
+    assert result[1] is big_summary
+    assert _visible_turns(result) == []
+    assert result[2].payload[REPLAY_GAP_PAYLOAD_KEY]["dropped_turns"] == 2
+
+
+def test_record_budget_still_applies_with_token_budget() -> None:
+    records = _tool_session(turns=3)
+    # system + summary + 2 turns x 10 records = 22: the oldest turn goes.
+    result = build_replay(records, budget=22, token_budget=1_000_000)
+    assert _visible_turns(result) == ["turn1", "turn2"]
+
+
+@pytest.mark.asyncio
+async def test_replay_for_turn_applies_token_budget(
+    session_store: FilesystemSessionStore,
+) -> None:
+    await session_store.append_raw(_tool_session(turns=8, result_chars=10_000))
+    result = await session_store.replay_for_turn("s1", 5000, token_budget=110_000)
+    assert _visible_turns(result) == ["turn3", "turn4", "turn5", "turn6", "turn7"]

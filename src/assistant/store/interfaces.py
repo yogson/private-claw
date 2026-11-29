@@ -210,7 +210,9 @@ class SessionStoreInterface(ABC):
         """
 
     @abstractmethod
-    async def replay_for_turn(self, session_id: str, budget: int) -> list[SessionRecord]:
+    async def replay_for_turn(
+        self, session_id: str, budget: int, token_budget: int | None = None
+    ) -> list[SessionRecord]:
         """
         Reconstruct model-facing history for context assembly.
 
@@ -221,7 +223,9 @@ class SessionStoreInterface(ABC):
           (open tool calls must not appear in the replayed suffix).
         - tool_result records without a matching assistant_tool_call are excluded.
         - The newest session-scoped system_message is prepended when present.
-        - Context budget is enforced by dropping the oldest complete turns first.
+        - Context budget is enforced by dropping the oldest complete turns first:
+          ``budget`` caps the record count, ``token_budget`` (optional) caps the
+          estimated tokens. Compaction summaries are never dropped for the token budget.
         - Output is deterministic for the same persisted input and budget.
         """
 

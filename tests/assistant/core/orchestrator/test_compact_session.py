@@ -1,5 +1,6 @@
 """Orchestrator-level tests for _compact_session and _should_compact_session."""
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -8,7 +9,7 @@ import pytest
 
 from assistant.core.config.schemas import CompactionConfig
 from assistant.core.orchestrator.payloads import records_to_messages
-from assistant.core.orchestrator.service import Orchestrator
+from assistant.core.orchestrator.service import Orchestrator, _replay_gap
 from assistant.store.models import (
     SessionRecord,
     SessionRecordType,
@@ -918,15 +919,20 @@ class TestManualCompactSession:
 # ---------------------------------------------------------------------------
 # Replay drops unsummarized turns -> forced compaction, gap marker, staleness header
 # (case study tg:239146894:f3c31ed2e1f7: context kept under the token threshold by
-# the 50-record replay window, so dropped turns were never summarized)
+# the 50-record replay window, so dropped turns were never summarized). Replay is now
+# limited by ``replay_token_budget`` (default 2 x token_threshold = 240k here).
 # ---------------------------------------------------------------------------
 
 _T0 = datetime(2026, 11, 27, 9, 0, tzinfo=UTC)
 
 
-def _tool_heavy_turn(start: int, index: int) -> list[SessionRecord]:
+def _tool_heavy_turn(
+    start: int, index: int, result_chars: int = 0, context_tokens: int = 80_000
+) -> list[SessionRecord]:
     """A complete turn with two tool calls: 6 model-facing records + terminal.
-    The context it reports (80k) is well below the 120k threshold."""
+    Each tool result carries ``result_chars`` chars of output (~result_chars/2
+    estimated tokens). By default the context it reports (80k) is well below
+    the 120k threshold."""
     turn_id = f"t{index}"
     ts = _T0.replace(minute=index)
     records = [
@@ -960,20 +966,34 @@ def _tool_heavy_turn(start: int, index: int) -> list[SessionRecord]:
                     "message_id": f"tr-{call_id}",
                     "tool_call_id": call_id,
                     "tool_name": "shell_execute_readonly",
-                    "result": {"ok": True},
+                    "result": {"out": "x" * result_chars} if result_chars else {"ok": True},
                 },
             )
         )
     records.append(
         _assistant_with_usage(
-            start + 5, turn_id=turn_id, input_tokens=300_000, last_request_input_tokens=80_000
+            start + 5,
+            turn_id=turn_id,
+            input_tokens=300_000,
+            last_request_input_tokens=context_tokens,
         )
     )
     records.append(_terminal(start + 6, turn_id=turn_id))
     return [r.model_copy(update={"timestamp": ts}) for r in records]
 
 
-async def _seed_long_session(store: object, turns: int, summaries: int = 1) -> None:
+# Two 28k-char results: ~28k estimated tokens per turn, so 8 turns fit the 240k
+# default replay budget and a 12-turn session drops 4 turns (24 records).
+_HEAVY_RESULT_CHARS = 28_000
+
+
+async def _seed_long_session(
+    store: object,
+    turns: int,
+    summaries: int = 1,
+    result_chars: int = 0,
+    context_tokens: Callable[[int], int] | None = None,
+) -> None:
     records = [_system(0)]
     for p in range(summaries):
         # Legacy summary: no harness header / written_at metadata.
@@ -986,7 +1006,12 @@ async def _seed_long_session(store: object, turns: int, summaries: int = 1) -> N
         )
     seq = 10
     for i in range(turns):
-        records += _tool_heavy_turn(seq, i)
+        records += _tool_heavy_turn(
+            seq,
+            i,
+            result_chars=result_chars,
+            context_tokens=context_tokens(i) if context_tokens else 80_000,
+        )
         seq += 7
     await store.append_raw(records)  # type: ignore[attr-defined]
 
@@ -1072,12 +1097,12 @@ class TestReplayDropForcesCompaction:
     async def test_regression_many_turns_after_summary_under_threshold_compacts(
         self, tmp_path: object
     ) -> None:
-        """12 complete tool-heavy turns after the last summary: replay (50 records) drops
-        the oldest ones while the context (80k) stays under the 120k threshold. The turn
-        must compact them first instead of dropping them silently."""
+        """12 complete tool-heavy turns after the last summary: replay (token budget)
+        drops the oldest ones while the reported context (80k) stays under the 120k
+        threshold. The turn must compact them first instead of dropping them silently."""
         cfg = _case_study_config()
         orch, store = _build_real_store_orchestrator(tmp_path, cfg)
-        await _seed_long_session(store, turns=12)
+        await _seed_long_session(store, turns=12, result_chars=_HEAVY_RESULT_CHARS)
         # Precondition (the bug): the token threshold alone never fires.
         assert await orch._should_compact_session("s1") is None  # noqa: SLF001
 
@@ -1113,7 +1138,7 @@ class TestReplayDropForcesCompaction:
     async def test_limit_exhausted_does_not_compact_but_marks_gap(self, tmp_path: object) -> None:
         cfg = _case_study_config(max_compactions=1)
         orch, store = _build_real_store_orchestrator(tmp_path, cfg)
-        await _seed_long_session(store, turns=12, summaries=1)
+        await _seed_long_session(store, turns=12, summaries=1, result_chars=_HEAVY_RESULT_CHARS)
 
         with patch("assistant.core.orchestrator.service.logger") as mock_logger:
             contents = await _run_turn_capture(orch)
@@ -1133,7 +1158,7 @@ class TestReplayDropForcesCompaction:
     @pytest.mark.asyncio
     async def test_no_drop_below_threshold_does_not_compact(self, tmp_path: object) -> None:
         orch, store = _build_real_store_orchestrator(tmp_path, _case_study_config())
-        await _seed_long_session(store, turns=6)  # 36 records: fits the budget
+        await _seed_long_session(store, turns=6)  # 36 small records: fits the budget
 
         with patch("assistant.core.orchestrator.service.logger") as mock_logger:
             contents = await _run_turn_capture(orch)
@@ -1142,6 +1167,80 @@ class TestReplayDropForcesCompaction:
         events = [c.args[0] for c in mock_logger.warning.call_args_list]
         assert "replay.turns_dropped" not in events
         assert not any(c.startswith("[Context gap") for c in contents)
+
+
+class TestTokenReplayBudget:
+    @pytest.mark.asyncio
+    async def test_tool_heavy_session_within_budget_replays_more_than_50_records(
+        self, tmp_path: object
+    ) -> None:
+        """12 small tool-heavy turns are 72 model-facing records but a few thousand
+        tokens: all of them are replayed, nothing is dropped, nothing is compacted."""
+        orch, store = _build_real_store_orchestrator(tmp_path, _case_study_config())
+        await _seed_long_session(store, turns=12)
+
+        with patch("assistant.core.orchestrator.service.logger") as mock_logger:
+            contents = await _run_turn_capture(orch)
+
+        _summarizer(orch).assert_not_awaited()
+        events = [c.args[0] for c in mock_logger.warning.call_args_list]
+        assert "replay.turns_dropped" not in events
+        assert not any(c.startswith("[Context gap") for c in contents)
+        assert all(f"request {i}" in contents for i in range(12))
+        assert len(await orch._replay("s1")) > 50  # noqa: SLF001
+
+    @pytest.mark.asyncio
+    async def test_token_threshold_triggers_compaction_before_replay_drops(
+        self, tmp_path: object
+    ) -> None:
+        """Tool-heavy turns of ~10k estimated tokens each; the reported context grows
+        with them (+25k system prompt and tools). After 12 turns the context (145k)
+        exceeds the 120k threshold while the replay (~120k) is still within its budget
+        (240k): compaction runs because of the threshold, not because of a replay drop."""
+        orch, store = _build_real_store_orchestrator(tmp_path, _case_study_config())
+        await _seed_long_session(
+            store,
+            turns=12,
+            result_chars=10_000,
+            context_tokens=lambda i: 25_000 + 10_000 * (i + 1),
+        )
+        assert _replay_gap(await orch._replay("s1")) is None  # noqa: SLF001
+        assert await orch._should_compact_session("s1") is not None  # noqa: SLF001
+
+        with patch("assistant.core.orchestrator.service.logger") as mock_logger:
+            contents = await _run_turn_capture(orch)
+
+        summarize = _summarizer(orch)
+        summarize.assert_awaited_once()
+        summarized = "\n".join(str(m.content) for m in summarize.call_args.args[0])
+        assert "request 0" in summarized and "request 6" in summarized
+        assert "request 7" not in summarized
+        warnings = [c.args[0] for c in mock_logger.warning.call_args_list]
+        infos = [c.args[0] for c in mock_logger.info.call_args_list]
+        assert "replay.turns_dropped" not in warnings
+        assert "replay.turns_dropped_after_compaction" not in warnings
+        assert "orchestrator.compaction_forced_by_replay_drop" not in infos
+        assert not any(c.startswith("[Context gap") for c in contents)
+        assert all(f"request {i}" in contents for i in range(7, 12))
+
+    @pytest.mark.asyncio
+    async def test_configured_replay_token_budget_is_used(self, tmp_path: object) -> None:
+        # 150k explicit budget: 5 turns of ~28k estimated tokens fit, 7 of 12 are dropped.
+        cfg = _case_study_config(max_compactions=1, replay_token_budget=150_000)
+        orch, store = _build_real_store_orchestrator(tmp_path, cfg)
+        await _seed_long_session(store, turns=12, result_chars=_HEAVY_RESULT_CHARS)
+
+        with patch("assistant.core.orchestrator.service.logger") as mock_logger:
+            contents = await _run_turn_capture(orch)
+
+        gap = [c for c in contents if c.startswith("[Context gap")]
+        assert len(gap) == 1
+        assert "7 earlier turns (42 records" in gap[0]
+        dropped_call = next(
+            c for c in mock_logger.warning.call_args_list if c.args[0] == "replay.turns_dropped"
+        )
+        assert dropped_call.kwargs["dropped_turns"] == 7
+        assert dropped_call.kwargs["dropped_tokens"] > 7 * 28_000
 
 
 class TestSummaryStalenessHeader:

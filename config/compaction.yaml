@@ -5,5 +5,9 @@ summarizer_max_tokens: 8192
 min_turns_before_compact: 5
 max_compactions: 3
 keep_recent_turns: 5
+# Max estimated tokens (chars/2) of replayed history; older turns beyond it are dropped
+# and force a compaction. Empty = min(2 x token_threshold, 600000). Must be between
+# token_threshold and 600000 (token_threshold itself must be <= 600000).
+replay_token_budget:
 # Custom summarizer system prompt. Leave empty to use the built-in default prompt.
 compaction_prompt: ""
