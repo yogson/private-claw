@@ -47,9 +47,11 @@ REPLAY_TOKEN_LOW_WATERMARK = 0.75
 # turn_terminal yet (crashed, killed by a restart, or still running) or startup recovery
 # closed it as interrupted. One text for both, so recovery does not change the replay.
 INTERRUPTED_TURN_MARKER = (
-    "[Turn interrupted: no reply to the message above was recorded (the turn crashed, "
-    "was stopped by a restart, or is still running). Tool calls made in it are not "
-    "shown and may or may not have taken effect; verify before relying on them.]"
+    "[Turn interrupted: no reply to the message above was recorded (the turn crashed or "
+    "was stopped by a restart). Tool calls made in it are not shown and may or may not "
+    "have taken effect. Do not repeat side-effectful actions from it (merges, restarts, "
+    "deployments, sending messages, delegating tasks, writes) without first verifying "
+    "the current state, e.g. the PR, issue or task status; if unsure, ask the user.]"
 )
 
 
