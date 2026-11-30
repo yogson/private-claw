@@ -536,7 +536,8 @@ class TestOrchestratorExecuteTurn:
         call_kwargs = mock_pydantic_adapter.run_turn.call_args.kwargs
         assert len(call_kwargs["messages"]) == 1
         assert call_kwargs["messages"][0]["content"] == "Hello"
-        assert mock_store.sessions.append.call_count == 2
+        # Turn start (user message), end of turn (turn records), terminal.
+        assert mock_store.sessions.append.call_count == 3
 
     @pytest.mark.asyncio
     async def test_existing_session_calls_provider(
@@ -562,7 +563,8 @@ class TestOrchestratorExecuteTurn:
         call_kwargs = mock_pydantic_adapter.run_turn.call_args.kwargs
         assert len(call_kwargs["messages"]) == 1
         assert call_kwargs["messages"][0]["content"] == "What is 2+2?"
-        assert mock_store.sessions.append.call_count == 2
+        # Turn start (user message), end of turn (turn records), terminal.
+        assert mock_store.sessions.append.call_count == 3
 
     @pytest.mark.asyncio
     async def test_memory_search_handler_is_exposed_to_agent_deps(
@@ -685,7 +687,7 @@ class TestOrchestratorExecuteTurn:
             session_factory=mock_session_factory,
         )
         await orch.execute_turn(_minimal_event(text="trace me"))
-        initial_records = mock_store.sessions.append.call_args_list[0][0][0]
+        initial_records = mock_store.sessions.append.call_args_list[1][0][0]
         summaries = [r for r in initial_records if r.record_type == SessionRecordType.TURN_SUMMARY]
         assert len(summaries) == 1
         prompt_trace = summaries[0].payload["capability_audit"]["prompt_trace"]
@@ -710,8 +712,14 @@ class TestOrchestratorExecuteTurn:
         )
         event = _minimal_event(event_id="ev-99", text="Hi")
         await orch.execute_turn(event)
-        initial_records = mock_store.sessions.append.call_args_list[0][0][0]
-        final_records = mock_store.sessions.append.call_args_list[1][0][0]
+        (started_record,) = mock_store.sessions.append.call_args_list[0][0][0]
+        initial_records = mock_store.sessions.append.call_args_list[1][0][0]
+        final_records = mock_store.sessions.append.call_args_list[2][0][0]
+        # The user message is written at turn start, and again (skipped by the store's
+        # event_id dedup) with the turn's records at the end.
+        assert started_record == initial_records[0].model_copy(
+            update={"timestamp": started_record.timestamp}
+        )
         assert len(initial_records) == 2
         assert initial_records[0].record_type == SessionRecordType.USER_MESSAGE
         assert initial_records[0].payload["content"] == "Hi"

@@ -13,9 +13,11 @@ from datetime import UTC, datetime
 
 from assistant.store.models import (
     REPLAY_GAP_PAYLOAD_KEY,
+    REPLAY_INTERRUPTED_PAYLOAD_KEY,
     SessionRecord,
     SessionRecordType,
     SystemMessageScope,
+    TurnTerminalStatus,
 )
 
 _MODEL_TURN_TYPES = frozenset(
@@ -40,6 +42,15 @@ _RECORD_OVERHEAD_TOKENS = 8
 # turns with the same first visible turn, so its prefix (and the provider's prompt cache
 # of it) stays stable instead of shifting by one turn on every turn.
 REPLAY_TOKEN_LOW_WATERMARK = 0.75
+
+# Reply shown after the user message of a turn that never recorded one: the turn has no
+# turn_terminal yet (crashed, killed by a restart, or still running) or startup recovery
+# closed it as interrupted. One text for both, so recovery does not change the replay.
+INTERRUPTED_TURN_MARKER = (
+    "[Turn interrupted: no reply to the message above was recorded (the turn crashed, "
+    "was stopped by a restart, or is still running). Tool calls made in it are not "
+    "shown and may or may not have taken effect; verify before relying on them.]"
+)
 
 
 def estimate_record_tokens(record: SessionRecord) -> int:
@@ -73,9 +84,15 @@ def build_replay(
     - Finds the newest session-scoped system_message and prepends it.
     - Collects COMPACTION_SUMMARY records (oldest→newest) and prepends them
       after the system message so the LLM sees the full chain of summaries.
-    - Collects only complete turns (turns with a turn_terminal record).
-    - For each complete turn, strips non-model-facing record types and
+    - Collects complete turns (turns with a turn_terminal record) and unfinished
+      turns that have a user_message (persisted at turn start; no terminal because the
+      turn crashed, was killed by a restart, or is still running).
+    - For each turn, strips non-model-facing record types and
       removes orphan tool_result records (no matching tool_call).
+    - A turn without an assistant_message that is unfinished, or that startup
+      recovery closed as ``interrupted``, gets a synthetic assistant_message
+      (``INTERRUPTED_TURN_MARKER``, payload key ``REPLAY_INTERRUPTED_PAYLOAD_KEY``)
+      after its records, so its user message stays visible and is marked unanswered.
     - Drops oldest complete turns until the total fits within budget (records)
       and token_budget (estimated tokens, see ``estimate_record_tokens``). Over the
       token budget it drops down to ``REPLAY_TOKEN_LOW_WATERMARK`` of it, and the
@@ -110,8 +127,7 @@ def build_replay(
     ordered = sorted(records, key=lambda r: r.sequence)
     latest_system_msg = _find_latest_session_system_message(ordered)
     compaction_summaries = _collect_compaction_summaries(ordered)
-    complete_turns = _collect_complete_turns(ordered)
-    turn_slots = [_filter_turn_records(tr) for tr in complete_turns]
+    turn_slots = [_turn_slot(tr) for tr in _collect_turns(ordered)]
     turn_slots = [s for s in turn_slots if s]
 
     result: list[SessionRecord] = []
@@ -239,7 +255,8 @@ def _find_latest_session_system_message(
     return latest
 
 
-def _collect_complete_turns(ordered: list[SessionRecord]) -> list[list[SessionRecord]]:
+def _collect_turns(ordered: list[SessionRecord]) -> list[list[SessionRecord]]:
+    """Complete turns and unfinished turns with a user message, in order of first record."""
     turns: dict[str, list[SessionRecord]] = {}
     turn_order: list[str] = []
     for record in ordered:
@@ -248,12 +265,60 @@ def _collect_complete_turns(ordered: list[SessionRecord]) -> list[list[SessionRe
             turns[record.turn_id] = []
         turns[record.turn_id].append(record)
 
-    complete: list[list[SessionRecord]] = []
+    collected: list[list[SessionRecord]] = []
     for turn_id in turn_order:
         turn_records = turns[turn_id]
-        if any(r.record_type == SessionRecordType.TURN_TERMINAL for r in turn_records):
-            complete.append(turn_records)
-    return complete
+        if any(
+            r.record_type in (SessionRecordType.TURN_TERMINAL, SessionRecordType.USER_MESSAGE)
+            for r in turn_records
+        ):
+            collected.append(turn_records)
+    return collected
+
+
+def _turn_slot(turn_records: list[SessionRecord]) -> list[SessionRecord]:
+    """Model-facing records of one turn, plus the interrupted marker if it applies."""
+    slot = _filter_turn_records(turn_records)
+    if _is_interrupted(turn_records, slot):
+        slot.append(_interrupted_marker(slot[-1]))
+    return slot
+
+
+def _is_interrupted(turn_records: list[SessionRecord], slot: list[SessionRecord]) -> bool:
+    """Whether the turn's user message has no recorded reply because the turn never ended.
+
+    True when the slot has a user message but no assistant message, and the turn has no
+    terminal or a startup-recovery ``interrupted`` one. Turns that end without a reply on
+    purpose (confirmation resolutions: ``completed``) are not interrupted.
+    """
+    statuses = [
+        r.payload.get("status")
+        for r in turn_records
+        if r.record_type == SessionRecordType.TURN_TERMINAL
+    ]
+    if statuses and TurnTerminalStatus.INTERRUPTED.value not in statuses:
+        return False
+    return any(r.record_type == SessionRecordType.USER_MESSAGE for r in slot) and not any(
+        r.record_type == SessionRecordType.ASSISTANT_MESSAGE for r in slot
+    )
+
+
+def _interrupted_marker(last: SessionRecord) -> SessionRecord:
+    """Build the synthetic assistant_message that closes an interrupted turn."""
+    return SessionRecord(
+        session_id=last.session_id,
+        # Same sequence as the turn's last replayed record: it sorts right after it.
+        sequence=last.sequence,
+        event_id=f"replay-interrupted-{last.turn_id}",
+        turn_id=last.turn_id,
+        timestamp=last.timestamp,
+        record_type=SessionRecordType.ASSISTANT_MESSAGE,
+        payload={
+            "message_id": f"replay-interrupted-{last.turn_id}",
+            "content": INTERRUPTED_TURN_MARKER,
+            REPLAY_INTERRUPTED_PAYLOAD_KEY: True,
+        },
+    )
 
 
 def _filter_turn_records(turn_records: list[SessionRecord]) -> list[SessionRecord]:

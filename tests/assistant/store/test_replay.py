@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from assistant.store.filesystem.replay import (
+    INTERRUPTED_TURN_MARKER,
     REPLAY_TOKEN_LOW_WATERMARK,
     build_replay,
     estimate_record_tokens,
@@ -13,6 +14,7 @@ from assistant.store.filesystem.replay import (
 from assistant.store.filesystem.session import FilesystemSessionStore
 from assistant.store.models import (
     REPLAY_GAP_PAYLOAD_KEY,
+    REPLAY_INTERRUPTED_PAYLOAD_KEY,
     SessionRecord,
     SessionRecordType,
     SystemMessageScope,
@@ -80,14 +82,97 @@ def test_empty_records_returns_empty() -> None:
     assert build_replay([], budget=10) == []
 
 
-def test_incomplete_turn_excluded() -> None:
-    """Turns without turn_terminal are not included in replay."""
+def test_incomplete_turn_without_user_message_excluded() -> None:
+    """Turns with neither a turn_terminal nor a user_message are not replayed."""
     records = [
-        _rec(sequence=0, turn_id="t1"),
-        _rec(sequence=1, turn_id="t1", record_type=SessionRecordType.ASSISTANT_MESSAGE),
+        _rec(sequence=0, turn_id="t1", record_type=SessionRecordType.ASSISTANT_MESSAGE),
+        _rec(sequence=1, turn_id="t1", record_type=SessionRecordType.TURN_SUMMARY),
     ]
     result = build_replay(records, budget=20)
     assert result == []
+
+
+def _is_interrupted_marker(record: SessionRecord) -> bool:
+    return (
+        record.record_type == SessionRecordType.ASSISTANT_MESSAGE
+        and record.payload.get(REPLAY_INTERRUPTED_PAYLOAD_KEY) is True
+        and record.payload["content"] == INTERRUPTED_TURN_MARKER
+    )
+
+
+def test_in_flight_turn_user_message_replayed_with_interrupted_marker() -> None:
+    """A turn with only its turn-start user_message (no terminal yet: crashed, killed by
+    a restart, or still running) keeps the user message, marked as unanswered."""
+    records = [
+        _rec(sequence=0, turn_id="t1", payload={"message_id": "u1", "content": "first"}),
+        _rec(sequence=1, turn_id="t1", record_type=SessionRecordType.ASSISTANT_MESSAGE),
+        _terminal(sequence=2, turn_id="t1"),
+        _rec(sequence=3, turn_id="t2", payload={"message_id": "u2", "content": "lost reply"}),
+    ]
+    result = build_replay(records, budget=20)
+    assert [r.turn_id for r in result] == ["t1", "t1", "t2", "t2"]
+    user, marker = result[2:]
+    assert user.payload["content"] == "lost reply"
+    assert _is_interrupted_marker(marker)
+    assert marker.turn_id == "t2"
+    assert not any(_is_interrupted_marker(r) for r in result[:2])
+
+
+def test_recovered_interrupted_turn_replays_exactly_like_the_in_flight_one() -> None:
+    """Startup recovery closes the abandoned turn with an ``interrupted`` terminal: the
+    replay is unchanged, so the prompt-cache prefix survives the restart."""
+    in_flight = [
+        _rec(sequence=0, turn_id="t1", payload={"message_id": "u1", "content": "lost reply"}),
+    ]
+    recovered = [
+        *in_flight,
+        _terminal(sequence=1, turn_id="t1", status=TurnTerminalStatus.INTERRUPTED),
+    ]
+    before = build_replay(in_flight, budget=20)
+    after = build_replay(recovered, budget=20)
+    assert after == before
+    assert len(after) == 2 and _is_interrupted_marker(after[1])
+
+
+def test_turn_completed_without_reply_is_not_marked_interrupted() -> None:
+    """Confirmation resolutions are complete turns with no assistant reply on purpose."""
+    records = [
+        _rec(sequence=0, turn_id="confirmation-c1"),
+        _terminal(sequence=1, turn_id="confirmation-c1"),
+    ]
+    result = build_replay(records, budget=20)
+    assert [r.record_type for r in result] == [SessionRecordType.USER_MESSAGE]
+
+
+def test_interrupted_turn_with_a_reply_is_not_marked() -> None:
+    """A recovered turn whose reply was persisted (only the terminal write was lost)
+    replays as is."""
+    records = [
+        _rec(sequence=0, turn_id="t1"),
+        _rec(sequence=1, turn_id="t1", record_type=SessionRecordType.ASSISTANT_MESSAGE),
+        _terminal(sequence=2, turn_id="t1", status=TurnTerminalStatus.INTERRUPTED),
+    ]
+    result = build_replay(records, budget=20)
+    assert [r.record_type for r in result] == [
+        SessionRecordType.USER_MESSAGE,
+        SessionRecordType.ASSISTANT_MESSAGE,
+    ]
+    assert not any(_is_interrupted_marker(r) for r in result)
+
+
+def test_interrupted_turn_is_dropped_whole_by_the_budget() -> None:
+    """The marker belongs to its turn: the budget drops both or neither."""
+    records = [
+        _rec(sequence=0, turn_id="t1"),
+        _rec(sequence=1, turn_id="t2"),
+        _rec(sequence=2, turn_id="t2", record_type=SessionRecordType.ASSISTANT_MESSAGE),
+        _terminal(sequence=3, turn_id="t2"),
+    ]
+    result = build_replay(records, budget=3)
+    gap, *tail = result
+    assert gap.payload[REPLAY_GAP_PAYLOAD_KEY]["dropped_turns"] == 1
+    assert gap.payload[REPLAY_GAP_PAYLOAD_KEY]["dropped_records"] == 2
+    assert [r.turn_id for r in tail] == ["t2", "t2"]
 
 
 def test_complete_turn_included() -> None:
@@ -312,14 +397,22 @@ def test_multiple_complete_turns_ordered() -> None:
 
 
 def test_incomplete_turn_mixed_with_complete() -> None:
-    """Only the complete turn appears; the incomplete one is excluded."""
+    """Of an incomplete turn, only matched tool pairs are replayed (no open calls)."""
     records = [
         _rec(sequence=0, turn_id="t1"),
         _terminal(sequence=1, turn_id="t1"),
         _rec(sequence=2, turn_id="t2"),
+        _rec(
+            sequence=3,
+            turn_id="t2",
+            record_type=SessionRecordType.ASSISTANT_TOOL_CALL,
+            payload={"tool_call_id": "open", "tool_name": "x", "arguments_json": "{}"},
+        ),
     ]
     result = build_replay(records, budget=20)
-    assert all(r.turn_id == "t1" for r in result)
+    assert [r.turn_id for r in result] == ["t1", "t2", "t2"]
+    assert result[1].record_type == SessionRecordType.USER_MESSAGE
+    assert _is_interrupted_marker(result[2])
 
 
 # ---------------------------------------------------------------------------

@@ -161,7 +161,8 @@ class SessionStoreInterface(ABC):
         Append records to a session log.
 
         All records must have the same session_id.
-        Sequence numbers are assigned by the store.
+        Sequence numbers are assigned by the store. Records whose event_id is
+        already stored in the session are skipped (not duplicated).
         """
 
     @abstractmethod
