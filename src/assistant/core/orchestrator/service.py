@@ -1423,9 +1423,11 @@ class Orchestrator:
         messages = records_to_messages(records_to_summarize)
         failure: str | None = None
         error_type: str | None = None
+        failure_exc: Exception | None = None
         try:
             summary = await self._compaction_service.summarize(messages, trace_id)
         except Exception as exc:
+            failure_exc = exc
             error_type = type(exc).__name__
             failure = f"{error_type}: {exc}"
         else:
@@ -1446,6 +1448,9 @@ class Orchestrator:
                     (backoff.retry_after - backoff.last_failure_at).total_seconds()
                 ),
                 manual=not enforce_limit,
+                # A stack trace on the first failure only: programming errors stay
+                # diagnosable, an outage does not spam traces on every retry.
+                exc_info=failure_exc if backoff.failures == 1 else None,
             )
             return False
 

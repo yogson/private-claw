@@ -116,6 +116,23 @@ class TestBackoffSchedule:
         tracker.hydrate("s3", MagicMock())  # not a state: no backoff
         assert tracker.get("s3") is None
 
+    def test_hydrate_clamps_retry_after_to_the_cap(self) -> None:
+        tracker = CompactionBackoffTracker(clock=_Clock())
+        far = CompactionBackoffState(
+            failures=3, retry_after=_START + timedelta(days=365), last_failure_at=_START
+        )
+        tracker.hydrate("s1", far)
+        clamped = tracker.get("s1")
+        assert clamped is not None
+        assert clamped.retry_after == _START + timedelta(seconds=COMPACTION_BACKOFF_MAX_SECONDS)
+        assert clamped.failures == 3
+        # Within the cap: kept as persisted.
+        near = CompactionBackoffState(
+            failures=1, retry_after=_START + timedelta(minutes=5), last_failure_at=_START
+        )
+        tracker.hydrate("s2", near)
+        assert tracker.get("s2") == near
+
 
 class TestSessionStatePersistence:
     def test_round_trip(self) -> None:
@@ -137,6 +154,22 @@ class TestSessionStatePersistence:
         broken = {**legacy, "compaction_backoff": {"failures": "x"}}
         assert SessionState.from_dict(broken).compaction_backoff is None
 
+    @pytest.mark.parametrize("failures", [1e400, float("inf"), float("-inf")])
+    def test_overflowing_failures_read_as_no_backoff(self, failures: float) -> None:
+        # ``1e400`` parses to ``inf`` in JSON; ``int(inf)`` raises OverflowError.
+        raw = {
+            "failures": failures,
+            "retry_after": _START.isoformat(),
+            "last_failure_at": _START.isoformat(),
+        }
+        assert CompactionBackoffState.from_dict(raw) is None
+        state = {
+            "status": "active",
+            "last_activity_at": _START.isoformat(),
+            "compaction_backoff": raw,
+        }
+        assert SessionState.from_dict(state).compaction_backoff is None
+
 
 class TestAutomaticCompactionBackoff:
     @pytest.mark.asyncio
@@ -156,6 +189,8 @@ class TestAutomaticCompactionBackoff:
         assert "529 overloaded" in failed.kwargs["error"]
         assert failed.kwargs["error_type"] == "RuntimeError"
         assert failed.kwargs["retry_in_seconds"] == COMPACTION_BACKOFF_BASE_SECONDS
+        # First consecutive failure: stack trace attached for programming errors.
+        assert isinstance(failed.kwargs["exc_info"], RuntimeError)
         assert (
             failed.kwargs["retry_after"]
             == (_START + timedelta(seconds=COMPACTION_BACKOFF_BASE_SECONDS)).isoformat()
@@ -196,6 +231,7 @@ class TestAutomaticCompactionBackoff:
         failed = _call(mock_logger, "warning", "orchestrator.compaction_summarize_failed")
         assert failed.kwargs["attempt"] == 2
         assert failed.kwargs["retry_in_seconds"] == 2 * COMPACTION_BACKOFF_BASE_SECONDS
+        assert failed.kwargs["exc_info"] is None  # later failures stay one-line
 
         clock.advance(COMPACTION_BACKOFF_BASE_SECONDS)  # half of the new delay
         await _run_turn_capture(orch)

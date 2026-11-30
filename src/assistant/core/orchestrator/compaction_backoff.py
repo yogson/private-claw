@@ -19,6 +19,7 @@ at the end of each turn, so a restart does not reset it.
 """
 
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 from assistant.core.session.metadata import CompactionBackoffState
@@ -62,9 +63,14 @@ class CompactionBackoffTracker:
         """Load the persisted state of a session this process has not seen yet."""
         if session_id in self._states:
             return
-        self._states[session_id] = (
-            persisted if isinstance(persisted, CompactionBackoffState) else None
-        )
+        if not isinstance(persisted, CompactionBackoffState):
+            self._states[session_id] = None
+            return
+        # A corrupted value or a clock jump must not park compaction for longer than the cap.
+        latest = self._clock() + timedelta(seconds=COMPACTION_BACKOFF_MAX_SECONDS)
+        if persisted.retry_after > latest:
+            persisted = replace(persisted, retry_after=latest)
+        self._states[session_id] = persisted
 
     def get(self, session_id: str) -> CompactionBackoffState | None:
         return self._states.get(session_id)

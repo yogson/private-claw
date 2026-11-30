@@ -87,7 +87,7 @@ class CompactionBackoffState:
             failures = int(data["failures"])
             retry_after = _aware_utc(datetime.fromisoformat(str(data["retry_after"])))
             last_failure_at = _aware_utc(datetime.fromisoformat(str(data["last_failure_at"])))
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             return None
         if failures < 1:
             return None
