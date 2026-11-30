@@ -1416,6 +1416,42 @@ class TestRollingSummary:
         assert contents[index + 1] == INTERRUPTED_TURN_MARKER
 
     @pytest.mark.asyncio
+    async def test_second_compaction_input_is_kept_turns_plus_new_turns(
+        self, tmp_path: object
+    ) -> None:
+        """Turns the first compaction kept (keep_recent_turns) are summarized by the
+        second one; turns the first one already summarized are not sent again."""
+        cfg = _case_study_config(max_compactions=10, keep_recent_turns=5)
+        orch, store = _build_real_store_orchestrator(tmp_path, cfg)
+        await _seed_long_session(store, turns=12, summaries=0)  # t0..t11
+        _summarizer(orch).return_value = "rolling v1"
+
+        assert await orch._compact_session("s1", "trace-1", None)  # noqa: SLF001
+
+        first_input = [m.content for m in _summarizer(orch).call_args_list[0].args[0]]
+        assert {f"request {i}" for i in range(7)} <= set(first_input)  # t0..t6
+        assert not {f"request {i}" for i in range(7, 12)} & set(first_input)  # kept: t7..t11
+
+        more: list[SessionRecord] = []
+        for i, seq in zip(range(20, 23), range(1000, 1021, 7), strict=True):
+            more += _tool_heavy_turn(seq, i)
+        await store.append_raw(more)  # type: ignore[attr-defined]
+        _summarizer(orch).return_value = "rolling v2"
+
+        assert await orch._compact_session("s1", "trace-2", None)  # noqa: SLF001
+
+        second = _summarizer(orch).call_args_list[1]
+        second_input = [m.content for m in second.args[0]]
+        # t7..t9 were kept by the first compaction and now fall out of the window.
+        assert {f"request {i}" for i in range(7, 10)} <= set(second_input)
+        # Already summarized (t0..t6) and still kept (t10, t11, t20..t22): not in the input.
+        already = {f"request {i}" for i in range(7)}
+        still_kept = {f"request {i}" for i in (10, 11, 20, 21, 22)}
+        assert not (already | still_kept) & set(second_input)
+        assert len(second.kwargs["previous_summaries"]) == 1
+        assert second.kwargs["previous_summaries"][0].endswith("rolling v1")
+
+    @pytest.mark.asyncio
     async def test_max_compactions_still_counts_all_summaries(self, tmp_path: object) -> None:
         cfg = _case_study_config(max_compactions=3)
         orch, store = _build_real_store_orchestrator(tmp_path, cfg)

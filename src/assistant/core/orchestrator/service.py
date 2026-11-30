@@ -49,7 +49,7 @@ from assistant.core.confirmation import (
 )
 from assistant.core.events.models import SYSTEM_USER_ID, AttachmentMeta, OrchestratorEvent
 from assistant.core.orchestrator.attachments import AttachmentDownloaderInterface
-from assistant.core.orchestrator.compaction import ChatCompactionService
+from assistant.core.orchestrator.compaction import ChatCompactionService, SummaryTruncatedError
 from assistant.core.orchestrator.compaction_backoff import CompactionBackoffTracker
 from assistant.core.orchestrator.exc_detail import extract_cause_detail
 from assistant.core.orchestrator.models import OrchestratorResult
@@ -1438,10 +1438,16 @@ class Orchestrator:
         failure: str | None = None
         error_type: str | None = None
         failure_exc: Exception | None = None
+        failure_reason = "error"
         try:
             summary = await self._compaction_service.summarize(
                 messages, trace_id, previous_summaries=current_summaries
             )
+        except SummaryTruncatedError as exc:
+            # Not persisted: a cut-off summary would supersede the previous one.
+            error_type = type(exc).__name__
+            failure = f"{error_type}: {exc}"
+            failure_reason = "truncated"
         except Exception as exc:
             failure_exc = exc
             error_type = type(exc).__name__
@@ -1450,12 +1456,14 @@ class Orchestrator:
             if not isinstance(summary, str) or not summary.strip():
                 error_type = "EmptySummary"
                 failure = "summarizer returned an empty summary"
+                failure_reason = "empty"
         if failure is not None:
             backoff = self._compaction_backoff.record_failure(session_id, failure)
             logger.warning(
                 "orchestrator.compaction_summarize_failed",
                 session_id=session_id,
                 trace_id=trace_id,
+                reason=failure_reason,
                 error=failure,
                 error_type=error_type,
                 attempt=backoff.failures,

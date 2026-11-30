@@ -111,6 +111,14 @@ DELEGATION_COMPLETED_MARKER = "[[DELEGATION_COMPLETED]]"
 _DELEGATION_NOISE_KEYS = frozenset({"usage", "parent_turn_id"})
 
 
+class SummaryTruncatedError(Exception):
+    """The summarizer hit its output limit (``max_tokens``): the summary is cut off.
+
+    A truncated rolling summary would supersede the previous one and lose its last
+    sections, so it is treated as a summarizer failure.
+    """
+
+
 class ChatCompactionService:
     """Summarizes chat history using a lightweight LLM agent."""
 
@@ -157,6 +165,9 @@ class ChatCompactionService:
 
         Returns:
             One summary that supersedes ``previous_summaries``.
+
+        Raises:
+            SummaryTruncatedError: The summary stopped at the output length limit.
         """
         formatted = self._format_for_summary(messages)
         current = (now or datetime.now(UTC)).astimezone(UTC)
@@ -169,6 +180,12 @@ class ChatCompactionService:
             input_chars=len(prompt),
         )
         result = await self._agent.run(prompt, model_settings={"max_tokens": self._max_tokens})
+        # pydantic-ai normalizes Anthropic stop_reason "max_tokens" to "length".
+        if result.response.finish_reason == "length":
+            raise SummaryTruncatedError(
+                f"summary cut off at max_tokens={self._max_tokens}; "
+                "raise compaction.summarizer_max_tokens"
+            )
         summary = result.output
         logger.info(
             "compaction.summarize_complete",

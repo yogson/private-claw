@@ -5,9 +5,9 @@ summarizer_model_id: claude-sonnet-4-6
 summarizer_max_tokens: 16384
 min_turns_before_compact: 5
 # Safety limit on the number of automatic compactions of a session (/compact bypasses
-# it). Summaries are rolling (each one supersedes the previous), so this no longer
-# bounds the replayed summary size.
-max_compactions: 3
+# it). Summaries are rolling (each one supersedes the previous), so this does not
+# bound the replayed summary size; it only stops a runaway compaction loop.
+max_compactions: 30
 keep_recent_turns: 5
 # Max estimated tokens (chars/2) of replayed history; older turns beyond it are dropped
 # and force a compaction. Empty = min(2 x token_threshold, 600000). Must be between

@@ -126,7 +126,7 @@ class TestCompactionConfig:
         assert cfg.enabled is False
         assert cfg.token_threshold == 100_000
         assert cfg.summarizer_model_id == "claude-haiku-4-5"
-        assert cfg.max_compactions == 3
+        assert cfg.max_compactions == 30
         assert cfg.compaction_prompt == ""
 
     def test_custom_values(self) -> None:
@@ -467,6 +467,24 @@ async def test_summarize_passes_current_utc_time_to_summarizer() -> None:
     prompt = svc._agent.run.call_args.args[0]
     assert prompt.startswith("[Current date and time: 2026-11-27 09:32 UTC.")
     assert "USER: hello" in prompt
+
+
+@pytest.mark.asyncio
+async def test_summarize_raises_when_output_hit_the_length_limit() -> None:
+    """Anthropic stop_reason max_tokens reaches us as finish_reason "length": the summary
+    is cut off and must not be returned as a complete one."""
+    from assistant.agent.interfaces import LLMMessage, MessageRole
+    from assistant.core.orchestrator.compaction import SummaryTruncatedError
+
+    svc = ChatCompactionService.__new__(ChatCompactionService)
+    svc._max_tokens = 1024
+    svc._agent = MagicMock()
+    svc._agent.run = AsyncMock(
+        return_value=MagicMock(output="partial", response=MagicMock(finish_reason="length"))
+    )
+
+    with pytest.raises(SummaryTruncatedError, match="max_tokens=1024"):
+        await svc.summarize([LLMMessage(role=MessageRole.USER, content="hello")], "trace-1")
 
 
 # ---------------------------------------------------------------------------
