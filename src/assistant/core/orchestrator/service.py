@@ -50,6 +50,7 @@ from assistant.core.confirmation import (
 from assistant.core.events.models import SYSTEM_USER_ID, AttachmentMeta, OrchestratorEvent
 from assistant.core.orchestrator.attachments import AttachmentDownloaderInterface
 from assistant.core.orchestrator.compaction import ChatCompactionService
+from assistant.core.orchestrator.compaction_backoff import CompactionBackoffTracker
 from assistant.core.orchestrator.exc_detail import extract_cause_detail
 from assistant.core.orchestrator.models import OrchestratorResult
 from assistant.core.orchestrator.payloads import (
@@ -70,7 +71,9 @@ from assistant.core.orchestrator.persistence import (
 )
 from assistant.core.orchestrator.recap import SessionRecapService
 from assistant.core.orchestrator.token_usage import calculate_session_total_tokens
+from assistant.core.session.context import SessionContext
 from assistant.core.session.factory import SessionContextFactory
+from assistant.core.session.metadata import CompactionBackoffState
 from assistant.core.session.turn_queue import SessionTurnQueue
 from assistant.extensions.mcp.toolsets import is_mcp_tool_name
 from assistant.memory.interfaces import MemoryRetrievalInterface
@@ -297,6 +300,7 @@ class Orchestrator:
                 max_tokens=self._compaction_config.summarizer_max_tokens,
                 prompt=self._compaction_config.compaction_prompt,
             )
+        self._compaction_backoff = CompactionBackoffTracker()
         self._recap_config: RecapConfig = config.recap
         self._recap_service: SessionRecapService | None = None
         if self._recap_config.enabled:
@@ -347,6 +351,9 @@ class Orchestrator:
             ):
                 ctx = await self._session_factory.resume(event.session_id)
                 async with ctx:
+                    self._compaction_backoff.hydrate(
+                        event.session_id, getattr(ctx.state, "compaction_backoff", None)
+                    )
                     result = await self._run_turn(
                         event,
                         tool_call_notifier=tool_call_notifier,
@@ -354,6 +361,7 @@ class Orchestrator:
                         compaction_notifier=compaction_notifier,
                     )
                     ctx.increment_turn_count()
+                    self._sync_compaction_backoff(ctx)
                     await self._session_factory.persist_state(ctx)
                     return result
         except LockAcquisitionError as exc:
@@ -926,6 +934,12 @@ class Orchestrator:
                 compact_records = await self._should_compact_session(
                     session_id, force=gap is not None
                 )
+                if compact_records is not None and self._compaction_backed_off(
+                    session_id, trace_id, forced=gap is not None
+                ):
+                    # The summarizer failed recently: replay as without compaction
+                    # (token budget, low watermark, gap marker) until the backoff ends.
+                    compact_records = None
                 if compact_records is not None:
                     if gap is not None:
                         logger.info(
@@ -941,12 +955,16 @@ class Orchestrator:
                     if compacted and compaction_notifier is not None:
                         with suppress(Exception):
                             await compaction_notifier()
-                    records = await self._replay(session_id)
-                    remaining_gap = _replay_gap(records)
+                    # A skipped or failed compaction leaves the session untouched: the
+                    # replay above (and its gap marker) stays valid, no re-read and no
+                    # second drop warning for the same turn.
+                    remaining_gap = None
+                    if compacted:
+                        records = await self._replay(session_id)
+                        remaining_gap = _replay_gap(records)
                     if remaining_gap is not None:
-                        # Compaction was skipped (limit reached, summarizer failed) or the
-                        # kept-recent window alone exceeds the budget: the replay's gap
-                        # marker tells the model.
+                        # The kept-recent window alone exceeds the budget: the replay's
+                        # gap marker tells the model.
                         logger.warning(
                             "replay.turns_dropped_after_compaction",
                             session_id=session_id,
@@ -1198,6 +1216,8 @@ class Orchestrator:
         Runs in the session's turn slot and under the session lock, so it cannot
         interleave with a turn.
         ``max_compactions`` is not enforced; the kept-recent-turns window still applies.
+        The summarizer-failure backoff is bypassed (the user asked explicitly), but a
+        failure still extends it and a success clears it.
 
         Returns True if the session was compacted, False if there was nothing
         to compact. Raises on lock timeout or missing session.
@@ -1207,9 +1227,48 @@ class Orchestrator:
         async with self._turn_queue.slot(session_id, trace_id=trace_id, turn_kind="compaction"):
             ctx = await self._session_factory.resume(session_id)
             async with ctx:
-                return await self._compact_session(
+                self._compaction_backoff.hydrate(
+                    session_id, getattr(ctx.state, "compaction_backoff", None)
+                )
+                compacted = await self._compact_session(
                     session_id, trace_id, user_id, enforce_limit=False
                 )
+                if self._sync_compaction_backoff(ctx):
+                    await self._session_factory.persist_state(ctx)
+                return compacted
+
+    def _sync_compaction_backoff(self, ctx: SessionContext) -> bool:
+        """Mirror the in-memory backoff of the session into its persisted state.
+
+        Returns True when the state changed (the caller persists it).
+        """
+        current = self._compaction_backoff.get(ctx.session_id)
+        persisted = getattr(ctx.state, "compaction_backoff", None)
+        if not isinstance(persisted, CompactionBackoffState):
+            persisted = None
+        if persisted == current:
+            return False
+        ctx.state.compaction_backoff = current
+        return True
+
+    def _compaction_backed_off(self, session_id: str, trace_id: str, *, forced: bool) -> bool:
+        """True (and logs the skip) when automatic compaction waits after a failure."""
+        state = self._compaction_backoff.blocking(session_id)
+        if state is None:
+            return False
+        now = self._compaction_backoff.now()
+        logger.info(
+            "orchestrator.compaction_backoff_skip",
+            session_id=session_id,
+            trace_id=trace_id,
+            forced=forced,
+            failures=state.failures,
+            last_reason=state.last_reason,
+            last_failure_at=state.last_failure_at.isoformat(),
+            retry_after=state.retry_after.isoformat(),
+            retry_in_seconds=max(0, round((state.retry_after - now).total_seconds())),
+        )
+        return True
 
     def session_turn_slot(
         self, session_id: str, *, trace_id: str, turn_kind: str
@@ -1362,13 +1421,36 @@ class Orchestrator:
             return False
 
         messages = records_to_messages(records_to_summarize)
+        failure: str | None = None
+        error_type: str | None = None
+        failure_exc: Exception | None = None
         try:
             summary = await self._compaction_service.summarize(messages, trace_id)
         except Exception as exc:
+            failure_exc = exc
+            error_type = type(exc).__name__
+            failure = f"{error_type}: {exc}"
+        else:
+            if not isinstance(summary, str) or not summary.strip():
+                error_type = "EmptySummary"
+                failure = "summarizer returned an empty summary"
+        if failure is not None:
+            backoff = self._compaction_backoff.record_failure(session_id, failure)
             logger.warning(
                 "orchestrator.compaction_summarize_failed",
+                session_id=session_id,
                 trace_id=trace_id,
-                error=str(exc),
+                error=failure,
+                error_type=error_type,
+                attempt=backoff.failures,
+                retry_after=backoff.retry_after.isoformat(),
+                retry_in_seconds=round(
+                    (backoff.retry_after - backoff.last_failure_at).total_seconds()
+                ),
+                manual=not enforce_limit,
+                # A stack trace on the first failure only: programming errors stay
+                # diagnosable, an outage does not spam traces on every retry.
+                exc_info=failure_exc if backoff.failures == 1 else None,
             )
             return False
 
@@ -1431,6 +1513,7 @@ class Orchestrator:
                     exc_info=True,
                 )
 
+        backoff_cleared = self._compaction_backoff.reset(session_id)
         logger.info(
             "orchestrator.session_compacted",
             session_id=session_id,
@@ -1438,5 +1521,6 @@ class Orchestrator:
             original_record_count=len(records),
             preserved_summaries=len(previous_summaries),
             compaction_pass=compaction_pass,
+            backoff_cleared=backoff_cleared,
         )
         return True

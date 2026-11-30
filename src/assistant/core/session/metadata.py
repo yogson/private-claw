@@ -57,6 +57,52 @@ class SessionMetadata:
         )
 
 
+@dataclass(frozen=True)
+class CompactionBackoffState:
+    """Automatic compaction is paused after summarizer failures until ``retry_after``.
+
+    Owned by the orchestrator (``compaction_backoff``); persisted with the session state
+    so the backoff survives a restart.
+    """
+
+    failures: int
+    retry_after: datetime
+    last_failure_at: datetime
+    last_reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "failures": self.failures,
+            "retry_after": self.retry_after.isoformat(),
+            "last_failure_at": self.last_failure_at.isoformat(),
+            "last_reason": self.last_reason,
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> "CompactionBackoffState | None":
+        """Parse a persisted state; None when absent or malformed (no backoff)."""
+        if not isinstance(data, dict):
+            return None
+        try:
+            failures = int(data["failures"])
+            retry_after = _aware_utc(datetime.fromisoformat(str(data["retry_after"])))
+            last_failure_at = _aware_utc(datetime.fromisoformat(str(data["last_failure_at"])))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+        if failures < 1:
+            return None
+        return cls(
+            failures=failures,
+            retry_after=retry_after,
+            last_failure_at=last_failure_at,
+            last_reason=str(data.get("last_reason", "")),
+        )
+
+
+def _aware_utc(ts: datetime) -> datetime:
+    return ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts
+
+
 @dataclass
 class SessionState:
     """Mutable session state that changes during lifecycle."""
@@ -64,14 +110,18 @@ class SessionState:
     status: SessionStatus = SessionStatus.ACTIVE
     last_activity_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     turn_count: int = 0
+    compaction_backoff: CompactionBackoffState | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize state to dictionary for persistence."""
-        return {
+        data: dict[str, Any] = {
             "status": self.status.value,
             "last_activity_at": self.last_activity_at.isoformat(),
             "turn_count": self.turn_count,
         }
+        if self.compaction_backoff is not None:
+            data["compaction_backoff"] = self.compaction_backoff.to_dict()
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SessionState":
@@ -85,4 +135,5 @@ class SessionState:
             status=SessionStatus(data.get("status", "active")),
             last_activity_at=last_activity,
             turn_count=data.get("turn_count", 0),
+            compaction_backoff=CompactionBackoffState.from_dict(data.get("compaction_backoff")),
         )
