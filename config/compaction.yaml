@@ -1,13 +1,22 @@
 enabled: true
 token_threshold: 60000
 summarizer_model_id: claude-sonnet-4-6
-summarizer_max_tokens: 8192
+# Max output tokens of the rolling summary (one summary replaces the previous ones).
+summarizer_max_tokens: 16384
 min_turns_before_compact: 5
-max_compactions: 3
+# Safety limit on the number of automatic compactions of a session (/compact bypasses
+# it). Summaries are rolling (each one supersedes the previous), so this does not
+# bound the replayed summary size; it only stops a runaway compaction loop.
+max_compactions: 30
 keep_recent_turns: 5
 # Max estimated tokens (chars/2) of replayed history; older turns beyond it are dropped
 # and force a compaction. Empty = min(2 x token_threshold, 600000). Must be between
 # token_threshold and 600000 (token_threshold itself must be <= 600000).
 replay_token_budget:
-# Custom summarizer system prompt. Leave empty to use the built-in default prompt.
+# Custom summarizer system prompt. Leave empty to use the built-in rolling structured
+# summary prompt (sections: Language and conventions, Active work, Done since last
+# summary, Decisions and user rules, Waiting on user, Open questions and risks, Key
+# facts). A custom prompt replaces it entirely; one without those sections logs
+# compaction.custom_prompt_unstructured at startup. The summarizer input (date, current
+# summary, new turns) is the same either way.
 compaction_prompt: ""

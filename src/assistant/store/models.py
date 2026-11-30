@@ -32,6 +32,11 @@ REPLAY_GAP_PAYLOAD_KEY = "replay_gap"
 # whose user message has no recorded reply because the turn never ended. Never persisted.
 REPLAY_INTERRUPTED_PAYLOAD_KEY = "replay_interrupted"
 
+# Payload key (value: True) of a compaction_summary written as a rolling summary: it was
+# produced from the previous summaries plus the newly compacted turns, so it supersedes
+# every summary before it. Replay shows only the newest one. Persisted.
+ROLLING_SUMMARY_PAYLOAD_KEY = "rolling"
+
 
 class TurnTerminalStatus(StrEnum):
     """Terminal status values for turn completion."""

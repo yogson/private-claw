@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from assistant.core.orchestrator.compaction import SummaryTruncatedError
 from assistant.core.orchestrator.compaction_backoff import (
     COMPACTION_BACKOFF_BASE_SECONDS,
     COMPACTION_BACKOFF_MAX_SECONDS,
@@ -272,6 +273,36 @@ class TestAutomaticCompactionBackoff:
 
         await _run_turn_capture(orch)
         summarize.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_truncated_summary_is_a_failure_and_keeps_previous_summary(
+        self, tmp_path: object
+    ) -> None:
+        """A summary cut off by max_tokens would supersede the previous one and lose
+        its last sections: nothing is persisted, the previous summary is still
+        replayed, and the backoff applies."""
+        orch, store, _clock, summarize = await _failing_session(tmp_path)
+        summarize.side_effect = SummaryTruncatedError("summary cut off at max_tokens=16384")
+        before = await store.read_session("s1")
+
+        with patch("assistant.core.orchestrator.service.logger") as mock_logger:
+            contents = await _run_turn_capture(orch)
+
+        failed = _call(mock_logger, "warning", "orchestrator.compaction_summarize_failed")
+        assert failed.kwargs["reason"] == "truncated"
+        assert failed.kwargs["error_type"] == "SummaryTruncatedError"
+        assert failed.kwargs["attempt"] == 1
+        assert failed.kwargs["exc_info"] is None  # expected condition, no stack trace
+        assert orch._compaction_backoff.get("s1") is not None  # noqa: SLF001
+        stored = await store.read_session("s1")
+        assert _summary_count(stored) == _summary_count(before) == 1
+        assert [r.payload.get("content") for r in stored] == [
+            r.payload.get("content") for r in before
+        ]
+        assert any("Old summary 1." in c for c in contents)  # previous summary replayed
+
+        await _run_turn_capture(orch)
+        summarize.assert_awaited_once()  # backed off
 
     @pytest.mark.asyncio
     async def test_threshold_path_is_backed_off_too(self) -> None:

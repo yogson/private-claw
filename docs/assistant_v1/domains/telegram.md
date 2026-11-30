@@ -145,7 +145,7 @@ the Telegram transport only.
 - v1 configures Telegram native bot commands during polling startup using Bot API command metadata:
   - `/new` - start a fresh session for the current chat,
   - `/reset` - clear context for the currently active session,
-  - `/compact` - manually compact the active session (summarize older turns, keep the last `keep_recent_turns` verbatim); bypasses `token_threshold`, `min_turns_before_compact`, `max_compactions` and the summarizer-failure backoff (after a failed summary, automatic compaction of the session waits 5 min, doubling per consecutive failure up to 2 h; a `/compact` failure extends it, a success clears it) but still honors `enabled`,
+  - `/compact` - manually compact the active session (summarize older turns, keep the last `keep_recent_turns` verbatim; the summary is rolling: it updates the current summary, which then supersedes all earlier ones in replay); bypasses `token_threshold`, `min_turns_before_compact`, `max_compactions` and the summarizer-failure backoff (after a failed summary, automatic compaction of the session waits 5 min, doubling per consecutive failure up to 2 h; a `/compact` failure extends it, a success clears it) but still honors `enabled`,
   - `/wtf` - recap the active session in a few lines (one-shot LLM call over user/assistant dialogue only, tool calls excluded; model and budget in `config/recap.yaml`). Reads history without the session lock, so it answers during an active turn; the recap is never persisted or added to the agent context,
   - `/sessions` - list recent sessions and resume one via inline callbacks,
   - `/model` - select LLM model for the current session,

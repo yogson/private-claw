@@ -49,7 +49,7 @@ from assistant.core.confirmation import (
 )
 from assistant.core.events.models import SYSTEM_USER_ID, AttachmentMeta, OrchestratorEvent
 from assistant.core.orchestrator.attachments import AttachmentDownloaderInterface
-from assistant.core.orchestrator.compaction import ChatCompactionService
+from assistant.core.orchestrator.compaction import ChatCompactionService, SummaryTruncatedError
 from assistant.core.orchestrator.compaction_backoff import CompactionBackoffTracker
 from assistant.core.orchestrator.exc_detail import extract_cause_detail
 from assistant.core.orchestrator.models import OrchestratorResult
@@ -84,10 +84,15 @@ from assistant.observability.correlation import (
     reset_trace_id,
     set_trace_id,
 )
+from assistant.store.filesystem.replay import (
+    current_compaction_summaries,
+    model_facing_turn_records,
+)
 from assistant.store.idempotency.service import IngressIdempotencyService
 from assistant.store.interfaces import LockAcquisitionError, StoreFacadeInterface
 from assistant.store.models import (
     REPLAY_GAP_PAYLOAD_KEY,
+    ROLLING_SUMMARY_PAYLOAD_KEY,
     SessionRecord,
     SessionRecordType,
     SystemMessageScope,
@@ -1358,9 +1363,13 @@ class Orchestrator:
     ) -> bool:
         """Compact session by summarizing and clearing history.
 
-        Preserves system prompt records (constructed by capabilities) and all
-        previously created compaction summary records (up to max_compactions,
-        unless ``enforce_limit`` is False).
+        The summary is rolling: the summarizer gets the session's current summaries
+        (see ``current_compaction_summaries``: the latest rolling summary, or all
+        legacy ones, which it merges) plus the turns being compacted, and the new
+        summary supersedes them in replay. Preserves system prompt records
+        (constructed by capabilities) and all previously created compaction summary
+        records, which stay in the file for history and for the ``max_compactions``
+        safety limit (enforced unless ``enforce_limit`` is False).
 
         Returns True if the session was successfully compacted, False otherwise.
 
@@ -1391,9 +1400,9 @@ class Orchestrator:
         # Collect ALL system prompt records (capabilities constructs the system prompt).
         system_records = [r for r in records if r.record_type == SessionRecordType.SYSTEM_MESSAGE]
 
-        # Generate summary from raw chat only — exclude prior compaction summaries
-        # (re-summarizing them causes drift) and system messages (the summarizer
-        # has its own system prompt).
+        # The turns to summarize: chat records only. Prior summaries are passed
+        # separately as the current state to update, and system messages are left out
+        # (the summarizer has its own system prompt).
         chat_records = [
             r
             for r in records
@@ -1420,12 +1429,25 @@ class Orchestrator:
             )
             return False
 
-        messages = records_to_messages(records_to_summarize)
+        # Model-facing records as replay shows them: interrupted turns carry their
+        # marker, so the summarizer does not describe them as completed.
+        messages = records_to_messages(model_facing_turn_records(records_to_summarize))
+        current_summaries = [
+            str(r.payload.get("content") or "") for r in current_compaction_summaries(records)
+        ]
         failure: str | None = None
         error_type: str | None = None
         failure_exc: Exception | None = None
+        failure_reason = "error"
         try:
-            summary = await self._compaction_service.summarize(messages, trace_id)
+            summary = await self._compaction_service.summarize(
+                messages, trace_id, previous_summaries=current_summaries
+            )
+        except SummaryTruncatedError as exc:
+            # Not persisted: a cut-off summary would supersede the previous one.
+            error_type = type(exc).__name__
+            failure = f"{error_type}: {exc}"
+            failure_reason = "truncated"
         except Exception as exc:
             failure_exc = exc
             error_type = type(exc).__name__
@@ -1434,12 +1456,14 @@ class Orchestrator:
             if not isinstance(summary, str) or not summary.strip():
                 error_type = "EmptySummary"
                 failure = "summarizer returned an empty summary"
+                failure_reason = "empty"
         if failure is not None:
             backoff = self._compaction_backoff.record_failure(session_id, failure)
             logger.warning(
                 "orchestrator.compaction_summarize_failed",
                 session_id=session_id,
                 trace_id=trace_id,
+                reason=failure_reason,
                 error=failure,
                 error_type=error_type,
                 attempt=backoff.failures,
@@ -1476,6 +1500,8 @@ class Orchestrator:
                 "scope": SystemMessageScope.SESSION.value,
                 "written_at": now.isoformat(),
                 "covers_until": covers_until.isoformat(),
+                # Merged from the current summaries: replay shows only this one.
+                ROLLING_SUMMARY_PAYLOAD_KEY: True,
             },
         )
 
@@ -1520,6 +1546,7 @@ class Orchestrator:
             trace_id=trace_id,
             original_record_count=len(records),
             preserved_summaries=len(previous_summaries),
+            merged_summaries=len(current_summaries),
             compaction_pass=compaction_pass,
             backoff_cleared=backoff_cleared,
         )

@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from assistant.store.models import (
     REPLAY_GAP_PAYLOAD_KEY,
     REPLAY_INTERRUPTED_PAYLOAD_KEY,
+    ROLLING_SUMMARY_PAYLOAD_KEY,
     SessionRecord,
     SessionRecordType,
     SystemMessageScope,
@@ -84,8 +85,10 @@ def build_replay(
 
     Algorithm:
     - Finds the newest session-scoped system_message and prepends it.
-    - Collects COMPACTION_SUMMARY records (oldest→newest) and prepends them
-      after the system message so the LLM sees the full chain of summaries.
+    - Prepends the current compaction summaries after the system message (see
+      ``current_compaction_summaries``): the newest rolling summary, which
+      supersedes all earlier ones, or the full chain (oldest→newest) of a legacy
+      session that has no rolling summary yet.
     - Collects complete turns (turns with a turn_terminal record) and unfinished
       turns that have a user_message (persisted at turn start; no terminal because the
       turn crashed, was killed by a restart, or is still running).
@@ -128,7 +131,7 @@ def build_replay(
 
     ordered = sorted(records, key=lambda r: r.sequence)
     latest_system_msg = _find_latest_session_system_message(ordered)
-    compaction_summaries = _collect_compaction_summaries(ordered)
+    compaction_summaries = current_compaction_summaries(ordered)
     turn_slots = [_turn_slot(tr) for tr in _collect_turns(ordered)]
     turn_slots = [s for s in turn_slots if s]
 
@@ -139,7 +142,7 @@ def build_replay(
         result.append(latest_system_msg)
         remaining_budget -= 1
 
-    # Prepend compaction summaries (oldest→newest) so the LLM sees context.
+    # Prepend the current compaction summaries (oldest→newest) so the LLM sees context.
     for summary in compaction_summaries:
         if remaining_budget > 0:
             result.append(summary)
@@ -237,11 +240,44 @@ def _fmt_utc(ts: datetime) -> str:
     return ts.strftime("%Y-%m-%d %H:%M UTC")
 
 
-def _collect_compaction_summaries(
-    ordered: list[SessionRecord],
-) -> list[SessionRecord]:
-    """Collect all COMPACTION_SUMMARY records in sequence order (oldest→newest)."""
-    return [r for r in ordered if r.record_type == SessionRecordType.COMPACTION_SUMMARY]
+def is_rolling_summary(record: SessionRecord) -> bool:
+    """Whether a compaction summary supersedes all summaries written before it."""
+    return (
+        record.record_type == SessionRecordType.COMPACTION_SUMMARY
+        and record.payload.get(ROLLING_SUMMARY_PAYLOAD_KEY) is True
+    )
+
+
+def current_compaction_summaries(records: list[SessionRecord]) -> list[SessionRecord]:
+    """The compaction summaries that describe the session's compacted history now.
+
+    A rolling summary merges the previous summaries into one, so only the newest
+    rolling summary (and any summary after it, which a rolling compaction never
+    writes) is current; older summaries stay in the session file for history and
+    the compaction count. A legacy session (no rolling summary yet) keeps all its
+    summaries, oldest→newest, as replay always showed them.
+    """
+    summaries = [
+        r
+        for r in sorted(records, key=lambda r: r.sequence)
+        if r.record_type == SessionRecordType.COMPACTION_SUMMARY
+    ]
+    for index in range(len(summaries) - 1, -1, -1):
+        if is_rolling_summary(summaries[index]):
+            return summaries[index:]
+    return summaries
+
+
+def model_facing_turn_records(records: list[SessionRecord]) -> list[SessionRecord]:
+    """Turn records as replay shows them to the model, without any budget.
+
+    Same per-turn processing as ``build_replay``: non-model-facing records and
+    unpaired tool calls/results are dropped, and an interrupted turn gets the
+    synthetic ``INTERRUPTED_TURN_MARKER`` reply. Used for the compaction summarizer
+    input, so it does not describe an interrupted request as answered.
+    """
+    ordered = sorted(records, key=lambda r: r.sequence)
+    return [r for turn in _collect_turns(ordered) for r in _turn_slot(turn)]
 
 
 def _find_latest_session_system_message(
