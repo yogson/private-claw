@@ -551,3 +551,170 @@ async def test_compactions_line_counts_summaries_and_resets_stale_context(tmp_pa
 
     assert "  Context: 60,000 / 400,000 (15%)" in text
     assert "  Compactions: 1/10" in text
+
+
+# ---------------------------------------------------------------------------
+# Input token breakdown: new / cache read / cache write (#123)
+# ---------------------------------------------------------------------------
+
+
+def _input_lines(text: str) -> list[str]:
+    return [line for line in text.splitlines() if line.startswith("  Input:")]
+
+
+@pytest.mark.asyncio
+async def test_input_line_splits_input_into_new_read_and_write_in_every_block(
+    tmp_path: Path,
+) -> None:
+    """``Tokens`` stays as is; ``Input`` adds new + read + write == in, per block."""
+    store = FilesystemSessionStore(tmp_path / "sessions")
+    await store.append(_turn("t1", 0, _CACHED_USAGE))
+    service = UsageStatsService(session_store=store)
+
+    text = (await service.build_usage_response(_usage_event())).text
+
+    # in=200_000: 30_000 new + 150_000 read + 20_000 write, 150k / 200k = 75%
+    expected = "  Input: 30,000 new · 150,000 cache read · 20,000 cache write (75% from cache)"
+    assert _input_lines(text) == [expected] * 3  # session, today, month
+    assert text.count("  Tokens: 200000 in / 2000 out") == 3
+    assert text.count("Cost: $") == 3
+
+
+@pytest.mark.asyncio
+async def test_input_line_shows_1h_writes_only_when_non_zero_and_includes_them_in_write(
+    tmp_path: Path,
+) -> None:
+    """1h writes are a part of ``cache_write_tokens``, not an addition to it."""
+    store = FilesystemSessionStore(tmp_path / "sessions")
+    await store.append(_turn("t1", 0, {**_CACHED_USAGE, "cache_write_1h_tokens": 8_000}))
+    service = UsageStatsService(session_store=store)
+
+    text = (await service.build_usage_response(_usage_event())).text
+
+    expected = (
+        "  Input: 30,000 new · 150,000 cache read · 20,000 cache write (8,000 1h) (75% from cache)"
+    )
+    assert _input_lines(text) == [expected] * 3
+
+
+@pytest.mark.asyncio
+async def test_input_line_sums_turns_and_uses_thousands_separators(tmp_path: Path) -> None:
+    store = FilesystemSessionStore(tmp_path / "sessions")
+    first = {
+        "input_tokens": 1_000_000,
+        "output_tokens": 10,
+        "cache_read_tokens": 600_000,
+        "cache_write_tokens": 100_000,
+    }
+    second = {
+        "input_tokens": 234_567,
+        "output_tokens": 20,
+        "cache_read_tokens": 34_567,
+        "cache_write_tokens": 50_000,
+        "cache_write_1h_tokens": 5_000,
+    }
+    await store.append(_turn("t1", 0, first))
+    await store.append(_turn("t2", 2, second))
+    service = UsageStatsService(session_store=store)
+
+    text = (await service.build_usage_response(_usage_event())).text
+
+    # in = 1,234,567 = 500,000 new + 634,567 read + 150,000 write
+    expected = (
+        "  Input: 450,000 new · 634,567 cache read · 150,000 cache write (5,000 1h) "
+        "(51% from cache)"
+    )
+    assert _input_lines(text) == [expected] * 3
+    assert "  Tokens: 1234567 in / 30 out" in text
+
+
+@pytest.mark.asyncio
+async def test_input_line_old_records_without_cache_fields_count_as_new(tmp_path: Path) -> None:
+    """Records without cache fields don't crash: all their input counts as new."""
+    store = FilesystemSessionStore(tmp_path / "sessions")
+    await store.append(_turn("t1", 0, {"input_tokens": 5_000, "output_tokens": 50}))
+    await store.append(_turn("t2", 2, _CACHED_USAGE))
+    service = UsageStatsService(session_store=store)
+
+    text = (await service.build_usage_response(_usage_event())).text
+
+    # in = 205,000 = 35,000 new (5,000 old + 30,000) + 150,000 read + 20,000 write
+    assert "  Tokens: 205000 in / 2050 out" in text
+    assert (
+        _input_lines(text)
+        == ["  Input: 35,000 new · 150,000 cache read · 20,000 cache write (73% from cache)"] * 3
+    )
+
+
+@pytest.mark.asyncio
+async def test_input_line_only_old_records_has_zero_cache_and_zero_percent(
+    tmp_path: Path,
+) -> None:
+    store = FilesystemSessionStore(tmp_path / "sessions")
+    await store.append(_turn("t1", 0, {"input_tokens": 5_000, "output_tokens": 50}))
+    service = UsageStatsService(session_store=store)
+
+    text = (await service.build_usage_response(_usage_event())).text
+
+    assert (
+        _input_lines(text)
+        == ["  Input: 5,000 new · 0 cache read · 0 cache write (0% from cache)"] * 3
+    )
+
+
+@pytest.mark.asyncio
+async def test_input_line_zero_input_omits_percentage(tmp_path: Path) -> None:
+    """Output-only usage: input is 0, so no percentage (and no division by zero)."""
+    store = FilesystemSessionStore(tmp_path / "sessions")
+    await store.append(_turn("t1", 0, {"input_tokens": 0, "output_tokens": 70}))
+    service = UsageStatsService(session_store=store)
+
+    text = (await service.build_usage_response(_usage_event())).text
+
+    assert _input_lines(text) == ["  Input: 0 new · 0 cache read · 0 cache write"] * 3
+    assert "from cache" not in text
+
+
+@pytest.mark.asyncio
+async def test_input_line_includes_archived_rows_in_today_and_month_only(
+    tmp_path: Path,
+) -> None:
+    """After /reset the archived split feeds Today/Month; the empty session shows zeros."""
+    store = FilesystemSessionStore(tmp_path / "sessions")
+    archive_dir = tmp_path / "usage_archive"
+    await store.append(_turn("t1", 0, {**_CACHED_USAGE, "cache_write_1h_tokens": 8_000}))
+    service = UsageStatsService(session_store=store, archive_dir=archive_dir)
+    await service.archive_session_usage("tg:123", "123")
+    await store.clear_session("tg:123")
+    # Live turn on top of the archived one (new session after /reset).
+    await store.append(_turn("t2", 0, _CACHED_USAGE))
+
+    text = (await service.build_usage_response(_usage_event())).text
+
+    session, today, month = _input_lines(text)
+    assert (
+        session == "  Input: 30,000 new · 150,000 cache read · 20,000 cache write (75% from cache)"
+    )
+    both = (
+        "  Input: 60,000 new · 300,000 cache read · 40,000 cache write (8,000 1h) (75% from cache)"
+    )
+    assert today == month == both
+
+
+@pytest.mark.asyncio
+async def test_input_line_legacy_archive_rows_without_cache_fields(tmp_path: Path) -> None:
+    """Archive rows written before the cache split count as all-new input."""
+    store = FilesystemSessionStore(tmp_path / "sessions")
+    archive_dir = tmp_path / "usage_archive"
+    archive_dir.mkdir()
+    today = datetime.now(UTC).date().isoformat()
+    row = {"date": today, "input_tokens": 7_000, "output_tokens": 70, "cost_usd": 0.01}
+    (archive_dir / "123.jsonl").write_text(json.dumps(row) + "\n")
+    service = UsageStatsService(session_store=store, archive_dir=archive_dir)
+
+    text = (await service.build_usage_response(_usage_event())).text
+
+    session, today_line, month = _input_lines(text)
+    assert session == "  Input: 0 new · 0 cache read · 0 cache write"
+    legacy = "  Input: 7,000 new · 0 cache read · 0 cache write (0% from cache)"
+    assert today_line == month == legacy
