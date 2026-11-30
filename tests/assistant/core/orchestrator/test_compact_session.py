@@ -1289,3 +1289,146 @@ class TestSummaryStalenessHeader:
         legacy = _compaction_summary(0, content="[Session Compacted - Pass 1]\n\nOld.")
         messages = records_to_messages([legacy])
         assert [m.content for m in messages] == ["[Session Compacted - Pass 1]\n\nOld."]
+
+
+# ---------------------------------------------------------------------------
+# Rolling structured summary (#138): the summarizer updates the current summary and
+# replay shows only the newest one; legacy multi-summary sessions merge on the first
+# rolling compaction.
+# ---------------------------------------------------------------------------
+
+
+def _summary_records(records: list[SessionRecord]) -> list[SessionRecord]:
+    return [r for r in records if r.record_type == SessionRecordType.COMPACTION_SUMMARY]
+
+
+class TestRollingSummary:
+    @pytest.mark.asyncio
+    async def test_legacy_summaries_merge_on_first_rolling_compaction(
+        self, tmp_path: object
+    ) -> None:
+        cfg = _case_study_config(max_compactions=10)
+        orch, store = _build_real_store_orchestrator(tmp_path, cfg)
+        await _seed_long_session(store, turns=12, summaries=2)
+        before = await store.replay_for_turn("s1", 5000)  # type: ignore[attr-defined]
+        # Until the first rolling compaction, replay keeps the legacy chain.
+        assert [r.payload["content"] for r in _summary_records(before)] == [
+            "[Session Compacted - Pass 1]\n\nOld summary 1.",
+            "[Session Compacted - Pass 2]\n\nOld summary 2.",
+        ]
+        _summarizer(orch).return_value = "## Active work\n- merged state"
+
+        assert await orch._compact_session("s1", "trace-1", None)  # noqa: SLF001
+
+        previous = _summarizer(orch).call_args.kwargs["previous_summaries"]
+        assert previous == [
+            "[Session Compacted - Pass 1]\n\nOld summary 1.",
+            "[Session Compacted - Pass 2]\n\nOld summary 2.",
+        ]
+        stored = await store.read_session("s1")  # type: ignore[attr-defined]
+        # Older summaries stay in the file (history, /usage count, max_compactions).
+        assert len(_summary_records(stored)) == 3
+        replayed = _summary_records(await store.replay_for_turn("s1", 5000))  # type: ignore[attr-defined]
+        assert len(replayed) == 1
+        content = replayed[0].payload["content"]
+        assert content.startswith("[Session summary, written ")
+        assert "[Session Compacted - Pass 3]" in content
+        assert content.endswith("## Active work\n- merged state")
+        assert replayed[0].payload["rolling"] is True
+
+    @pytest.mark.asyncio
+    async def test_next_compaction_gets_only_latest_summary(self, tmp_path: object) -> None:
+        cfg = _case_study_config(max_compactions=10)
+        orch, store = _build_real_store_orchestrator(tmp_path, cfg)
+        await _seed_long_session(store, turns=12, summaries=2)
+        _summarizer(orch).return_value = "rolling v1"
+        assert await orch._compact_session("s1", "trace-1", None)  # noqa: SLF001
+        seq = 1000
+        more: list[SessionRecord] = []
+        for i in range(20, 32):
+            more += _tool_heavy_turn(seq, i)
+            seq += 7
+        await store.append_raw(more)  # type: ignore[attr-defined]
+        _summarizer(orch).return_value = "rolling v2"
+
+        assert await orch._compact_session("s1", "trace-2", None)  # noqa: SLF001
+
+        previous = _summarizer(orch).call_args.kwargs["previous_summaries"]
+        assert len(previous) == 1
+        assert previous[0].endswith("rolling v1")
+        stored = await store.read_session("s1")  # type: ignore[attr-defined]
+        assert len(_summary_records(stored)) == 4
+        replayed = _summary_records(await store.replay_for_turn("s1", 5000))  # type: ignore[attr-defined]
+        assert [r.payload["content"].rsplit("\n", 1)[-1] for r in replayed] == ["rolling v2"]
+        assert "[Session Compacted - Pass 4]" in replayed[0].payload["content"]
+
+    @pytest.mark.asyncio
+    async def test_turn_after_compaction_sees_only_latest_summary(self, tmp_path: object) -> None:
+        cfg = _case_study_config(max_compactions=10)
+        orch, store = _build_real_store_orchestrator(tmp_path, cfg)
+        await _seed_long_session(store, turns=12, summaries=2, result_chars=_HEAVY_RESULT_CHARS)
+        _summarizer(orch).return_value = "rolling state"
+
+        sent = await _run_turn_capture(orch)
+
+        _summarizer(orch).assert_awaited_once()  # forced by the replay drop (#126)
+        joined = "\n".join(str(c) for c in sent)
+        assert "rolling state" in joined
+        assert "Old summary 1." not in joined and "Old summary 2." not in joined
+
+    @pytest.mark.asyncio
+    async def test_first_compaction_has_no_previous_summaries(self) -> None:
+        records = [
+            _rec(sequence=0, turn_id="t1"),
+            _assistant_with_usage(1, turn_id="t1"),
+            _terminal(2, turn_id="t1"),
+            _rec(sequence=3, turn_id="t2"),
+            _assistant_with_usage(4, turn_id="t2"),
+            _terminal(5, turn_id="t2"),
+        ]
+        orch = _build_orchestrator(records)
+
+        assert await orch._compact_session("s1", "trace-1", None, records=records)  # noqa: SLF001
+
+        assert _summarizer(orch).call_args.kwargs["previous_summaries"] == []
+
+    @pytest.mark.asyncio
+    async def test_interrupted_turn_reaches_summarizer_with_marker(self) -> None:
+        from assistant.store.filesystem.replay import INTERRUPTED_TURN_MARKER
+
+        records = [
+            _rec(
+                sequence=0,
+                turn_id="t1",
+                payload={"message_id": "m0", "content": "merge PR #9 and restart"},
+            ),
+            # t1 has no reply and no terminal: killed by a restart.
+            _rec(sequence=1, turn_id="t2", payload={"message_id": "m1", "content": "status?"}),
+            _assistant_with_usage(2, turn_id="t2"),
+            _terminal(3, turn_id="t2"),
+        ]
+        orch = _build_orchestrator(records)
+
+        assert await orch._compact_session("s1", "trace-1", None, records=records)  # noqa: SLF001
+
+        contents = [m.content for m in _summarizer(orch).call_args.args[0]]
+        index = contents.index("merge PR #9 and restart")
+        assert contents[index + 1] == INTERRUPTED_TURN_MARKER
+
+    @pytest.mark.asyncio
+    async def test_max_compactions_still_counts_all_summaries(self, tmp_path: object) -> None:
+        cfg = _case_study_config(max_compactions=3)
+        orch, store = _build_real_store_orchestrator(tmp_path, cfg)
+        await _seed_long_session(store, turns=12, summaries=2)
+        assert await orch._compact_session("s1", "trace-1", None)  # noqa: SLF001
+        seq = 1000
+        more: list[SessionRecord] = []
+        for i in range(20, 32):
+            more += _tool_heavy_turn(seq, i)
+            seq += 7
+        await store.append_raw(more)  # type: ignore[attr-defined]
+
+        # Three summaries in the file (two legacy + one rolling): the limit is reached.
+        assert not await orch._compact_session("s1", "trace-2", None)  # noqa: SLF001
+        # /compact still bypasses it.
+        assert await orch._compact_session("s1", "trace-3", None, enforce_limit=False)  # noqa: SLF001

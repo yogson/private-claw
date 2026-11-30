@@ -225,6 +225,20 @@ class TestDialogueFiltering:
         assert text is not None
         assert text.index("first pass") < text.index("second pass") < text.index("USER: hi")
 
+    def test_only_current_summary_after_rolling_compaction(self) -> None:
+        rolling = _compaction_summary(2, "rolling state")
+        rolling = rolling.model_copy(update={"payload": {**rolling.payload, "rolling": True}})
+        records = [
+            _compaction_summary(0, "first pass"),
+            _compaction_summary(1, "second pass"),
+            rolling,
+            _user(3, "hi"),
+        ]
+        text = build_recap_input(records, max_input_chars=10_000)
+        assert text is not None
+        assert "rolling state" in text
+        assert "first pass" not in text and "second pass" not in text
+
     def test_compaction_summary_alone_is_recappable(self) -> None:
         text = build_recap_input([_compaction_summary(0, "old stuff")], max_input_chars=10_000)
         assert text == "Earlier context:\nold stuff"

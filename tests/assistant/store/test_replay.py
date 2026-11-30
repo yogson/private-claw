@@ -9,12 +9,15 @@ from assistant.store.filesystem.replay import (
     INTERRUPTED_TURN_MARKER,
     REPLAY_TOKEN_LOW_WATERMARK,
     build_replay,
+    current_compaction_summaries,
     estimate_record_tokens,
+    model_facing_turn_records,
 )
 from assistant.store.filesystem.session import FilesystemSessionStore
 from assistant.store.models import (
     REPLAY_GAP_PAYLOAD_KEY,
     REPLAY_INTERRUPTED_PAYLOAD_KEY,
+    ROLLING_SUMMARY_PAYLOAD_KEY,
     SessionRecord,
     SessionRecordType,
     SystemMessageScope,
@@ -733,3 +736,74 @@ async def test_replay_for_turn_applies_token_budget(
     await session_store.append_raw(_tool_session(turns=8, result_chars=10_000))
     result = await session_store.replay_for_turn("s1", 5000, token_budget=110_000)
     assert _visible_turns(result) == ["turn4", "turn5", "turn6", "turn7"]
+
+
+# ---------------------------------------------------------------------------
+# Rolling summaries (#138): only the newest rolling summary is replayed
+# ---------------------------------------------------------------------------
+
+
+def _rolling_summary(sequence: int, content: str) -> SessionRecord:
+    record = _summary(sequence)
+    return record.model_copy(
+        update={
+            "payload": {**record.payload, "content": content, ROLLING_SUMMARY_PAYLOAD_KEY: True}
+        }
+    )
+
+
+def _legacy_summary(sequence: int, content: str) -> SessionRecord:
+    record = _summary(sequence)
+    return record.model_copy(update={"payload": {**record.payload, "content": content}})
+
+
+def _summary_contents(records: list[SessionRecord]) -> list[str]:
+    return [
+        r.payload["content"]
+        for r in records
+        if r.record_type == SessionRecordType.COMPACTION_SUMMARY
+    ]
+
+
+def test_replay_keeps_all_legacy_summaries() -> None:
+    ts = datetime(2026, 1, 1, tzinfo=UTC)
+    records = [_legacy_summary(0, "old 1"), _legacy_summary(1, "old 2"), *_turn(2, "t1", ts)]
+
+    assert _summary_contents(build_replay(records, budget=100)) == ["old 1", "old 2"]
+
+
+def test_replay_shows_only_latest_rolling_summary() -> None:
+    ts = datetime(2026, 1, 1, tzinfo=UTC)
+    records = [
+        _legacy_summary(0, "old 1"),
+        _legacy_summary(1, "old 2"),
+        _rolling_summary(2, "rolling 1"),
+        _rolling_summary(3, "rolling 2"),
+        *_turn(4, "t1", ts),
+    ]
+
+    result = build_replay(records, budget=100)
+
+    assert _summary_contents(result) == ["rolling 2"]
+    assert result[0].record_type == SessionRecordType.COMPACTION_SUMMARY
+    assert [r.turn_id for r in result[1:]] == ["t1", "t1"]
+
+
+def test_current_compaction_summaries_order_independent() -> None:
+    records = [
+        _rolling_summary(2, "rolling"),
+        _legacy_summary(0, "old"),
+        _legacy_summary(5, "later"),
+    ]
+
+    assert _summary_contents(current_compaction_summaries(records)) == ["rolling", "later"]
+
+
+def test_model_facing_turn_records_marks_interrupted_turn() -> None:
+    ts = datetime(2026, 1, 1, tzinfo=UTC)
+    records = [*_turn(0, "t1", ts), _rec(sequence=3, turn_id="t2")]
+
+    result = model_facing_turn_records(records)
+
+    assert result[-1].payload["content"] == INTERRUPTED_TURN_MARKER
+    assert [r.record_type for r in result].count(SessionRecordType.TURN_TERMINAL) == 0

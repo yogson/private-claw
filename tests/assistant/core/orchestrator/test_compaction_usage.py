@@ -198,7 +198,7 @@ async def test_reset_during_compaction_is_serialized_and_archives_each_turn_once
     summarizing = asyncio.Event()
     release = asyncio.Event()
 
-    async def _slow_summarize(*_: object) -> str:
+    async def _slow_summarize(*_: object, **__: object) -> str:
         summarizing.set()
         await release.wait()
         return "Summary."
@@ -264,7 +264,7 @@ async def test_token_limit_auto_reset_is_serialized_with_compaction(tmp_path: Pa
     summarizing = asyncio.Event()
     release = asyncio.Event()
 
-    async def _slow_summarize(*_: object) -> str:
+    async def _slow_summarize(*_: object, **__: object) -> str:
         summarizing.set()
         await release.wait()
         return "Summary."

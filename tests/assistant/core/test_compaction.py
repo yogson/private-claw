@@ -406,7 +406,7 @@ class TestChatCompactionService:
         ]
         formatted = ChatCompactionService._format_for_summary(messages)
         assert "Let me check." in formatted
-        assert "[Tool call: memory_search]" in formatted
+        assert "[Tool call: memory_search()]" in formatted
 
     def test_instantiates_with_default_prompt(self) -> None:
         """Service can be created without a custom prompt (uses built-in default)."""

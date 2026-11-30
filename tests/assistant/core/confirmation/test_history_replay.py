@@ -151,7 +151,7 @@ async def test_resolution_recorded_during_compaction_survives(tmp_path: Path) ->
     summarizer_started = asyncio.Event()
     release_summarizer = asyncio.Event()
 
-    async def _slow_summarize(messages: object, trace_id: str) -> str:
+    async def _slow_summarize(messages: object, trace_id: str, **_: object) -> str:
         summarizer_started.set()
         await release_summarizer.wait()
         return "summary"

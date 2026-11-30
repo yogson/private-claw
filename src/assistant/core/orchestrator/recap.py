@@ -16,6 +16,7 @@ from pydantic_ai import Agent
 
 from assistant.core.confirmation.history import is_confirmation_record
 from assistant.core.orchestrator.persistence import FAILED_TURN_PLACEHOLDER
+from assistant.store.filesystem.replay import current_compaction_summaries
 from assistant.store.models import SessionRecord, SessionRecordType
 
 logger = structlog.get_logger(__name__)
@@ -92,11 +93,11 @@ def dialogue_lines(records: Sequence[SessionRecord]) -> list[tuple[str, str]]:
 
 
 def earlier_context(records: Sequence[SessionRecord]) -> list[str]:
-    """Return compaction summaries (oldest → newest): the only trace of compacted dialogue."""
+    """Return the current compaction summaries (oldest → newest), as replay shows them:
+    the only trace of compacted dialogue. Superseded (pre-rolling) summaries are skipped.
+    """
     summaries: list[str] = []
-    for record in sorted(records, key=lambda r: r.sequence):
-        if record.record_type != SessionRecordType.COMPACTION_SUMMARY:
-            continue
+    for record in current_compaction_summaries(list(records)):
         content = record.payload.get("content")
         if isinstance(content, str) and content.strip():
             summaries.append(content.strip())
