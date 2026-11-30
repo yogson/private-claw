@@ -234,6 +234,16 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             session_store=store.sessions,
             archive_dir=data_root / "runtime" / "usage_archive",
             default_model_id=runtime_config.model.default_model_id,
+            compaction_token_threshold=(
+                runtime_config.compaction.token_threshold
+                if runtime_config.compaction.enabled
+                else None
+            ),
+            max_compactions=(
+                runtime_config.compaction.max_compactions
+                if runtime_config.compaction.enabled
+                else None
+            ),
         )
         orchestrator = Orchestrator(
             store=store,

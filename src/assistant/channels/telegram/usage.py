@@ -15,6 +15,7 @@ import structlog
 from genai_prices import Usage, calc_price
 
 from assistant.channels.telegram.models import ChannelResponse, MessageType, NormalizedEvent
+from assistant.core.orchestrator.token_usage import latest_usage_record
 from assistant.store.filesystem.atomic import ensure_directory, file_append_lines
 from assistant.store.interfaces import SessionStoreInterface
 from assistant.store.models import SessionRecord, SessionRecordType
@@ -140,6 +141,46 @@ def _log_unpriced(unpriced: dict[str, str], path: str) -> None:
         logger.warning("usage.cost_unknown", model_id=model_id, reason=reason, path=path)
 
 
+def _context_tokens(records: list[SessionRecord]) -> int | None:
+    """Input size of the main agent's last model request in the session, if known.
+
+    ``None`` when the latest turn carries no ``last_request_input_tokens`` (records
+    written before it existed) or when a compaction replaced the history after that
+    turn: the stored size then describes the pre-compaction context, so it is
+    reported as unknown until the next turn persists a fresh value.
+    """
+    latest = latest_usage_record(records)
+    if latest is None:
+        return None
+    tokens = (latest.payload.get("usage") or {}).get("last_request_input_tokens")
+    if not isinstance(tokens, int) or isinstance(tokens, bool):
+        return None
+    if any(
+        r.record_type == SessionRecordType.COMPACTION_SUMMARY and r.timestamp > latest.timestamp
+        for r in records
+    ):
+        return None
+    return tokens
+
+
+def _context_lines(
+    records: list[SessionRecord], token_threshold: int | None, max_compactions: int | None
+) -> list[str]:
+    """``Context`` and ``Compactions`` lines for the "Current session" block."""
+    tokens = _context_tokens(records)
+    if tokens is None:
+        context = "unknown"
+    elif token_threshold:
+        context = f"{tokens:,} / {token_threshold:,} ({tokens / token_threshold:.0%})"
+    else:
+        context = f"{tokens:,}"
+    lines = [f"  Context: {context}"]
+    if max_compactions is not None:
+        used = sum(1 for r in records if r.record_type == SessionRecordType.COMPACTION_SUMMARY)
+        lines.append(f"  Compactions: {used}/{max_compactions}")
+    return lines
+
+
 def _archive_path(archive_dir: Path, user_id: str) -> Path:
     """Path to user's usage archive file (JSONL)."""
     safe_id = "".join(c if c.isalnum() or c in "-_" else "_" for c in user_id)
@@ -168,8 +209,12 @@ class UsageStatsService:
         session_store: SessionStoreInterface,
         archive_dir: Path | None = None,
         default_model_id: str = "claude-sonnet-4-5",
+        compaction_token_threshold: int | None = None,
+        max_compactions: int | None = None,
     ) -> None:
         self._store = session_store
+        self._compaction_token_threshold = compaction_token_threshold
+        self._max_compactions = max_compactions
         self._archive_dir = archive_dir
         self._default_model_id = default_model_id
 
@@ -318,6 +363,7 @@ class UsageStatsService:
         # Turns counted in a bucket below whose cost is unknown (counted as $0).
         unpriced_turns = 0
         unpriced: dict[str, str] = {}
+        session_records: list[SessionRecord] = []
 
         all_sessions = await self._store.list_sessions()
         for sid in all_sessions:
@@ -326,6 +372,8 @@ class UsageStatsService:
                 continue
             if not _session_belongs_to_user(sid, user_id, records):
                 continue
+            if sid == session_id:
+                session_records = records
             turn_to_user = _turn_user_id_map(records)
             for r in records:
                 if r.record_type != SessionRecordType.ASSISTANT_MESSAGE:
@@ -395,6 +443,9 @@ class UsageStatsService:
             "*Current session*",
             f"  Tokens: {session_bucket.input_tokens} in / {session_bucket.output_tokens} out",
             f"  Cost: ${session_bucket.cost_usd:.4f}",
+            *_context_lines(
+                session_records, self._compaction_token_threshold, self._max_compactions
+            ),
             "",
             "*Today (UTC)*",
             f"  Tokens: {day_bucket.input_tokens} in / {day_bucket.output_tokens} out",

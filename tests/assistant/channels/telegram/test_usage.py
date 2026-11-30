@@ -446,3 +446,108 @@ async def test_archive_compacted_usage_archives_only_removed_turns_for_every_use
     rows_999 = (archive_dir / "999.jsonl").read_text().strip().splitlines()
     assert len(rows_123) == 1  # t1 only; kept t3 is not archived
     assert len(rows_999) == 1  # t2 belongs to another user of the session
+
+
+def _compaction_summary(sequence: int, timestamp: datetime) -> SessionRecord:
+    return SessionRecord(
+        session_id="tg:123",
+        sequence=sequence,
+        event_id=f"compaction-{sequence}",
+        turn_id=f"compaction-{sequence}",
+        timestamp=timestamp,
+        record_type=SessionRecordType.COMPACTION_SUMMARY,
+        payload={"message_id": f"summary-{sequence}", "content": "summary"},
+    )
+
+
+def _service(store: FilesystemSessionStore) -> UsageStatsService:
+    return UsageStatsService(
+        session_store=store, compaction_token_threshold=400_000, max_compactions=10
+    )
+
+
+@pytest.mark.asyncio
+async def test_context_line_shows_last_request_size_threshold_and_percent(tmp_path: Path) -> None:
+    """Context is the last turn's last_request_input_tokens, not the summed run total."""
+    store = FilesystemSessionStore(tmp_path / "sessions")
+    await store.append(
+        _turn(
+            "t1",
+            0,
+            {"input_tokens": 500_000, "output_tokens": 100, "last_request_input_tokens": 300_000},
+        )
+    )
+    await store.append(
+        _turn(
+            "t2",
+            2,
+            {"input_tokens": 190_000, "output_tokens": 100, "last_request_input_tokens": 87_412},
+        )
+    )
+
+    text = (await _service(store).build_usage_response(_usage_event())).text
+
+    assert "  Context: 87,412 / 400,000 (22%)" in text
+    assert "  Compactions: 0/10" in text
+    # Existing totals are untouched (no thousands separators).
+    assert "690000 in / 200 out" in text
+    # The new lines belong to the "Current session" block.
+    assert text.index("Context:") < text.index("*Today")
+
+
+@pytest.mark.asyncio
+async def test_context_line_unknown_without_last_request_tokens(tmp_path: Path) -> None:
+    """Records written before last_request_input_tokens existed show unknown."""
+    store = FilesystemSessionStore(tmp_path / "sessions")
+    await store.append(_turn("t1", 0, {"input_tokens": 200_000, "output_tokens": 2_000}))
+
+    text = (await _service(store).build_usage_response(_usage_event())).text
+
+    assert "  Context: unknown" in text
+    assert "Compactions: 0/10" in text
+
+
+@pytest.mark.asyncio
+async def test_context_line_without_compaction_config_shows_size_only(tmp_path: Path) -> None:
+    """With compaction unconfigured there is no threshold, percent or compactions line."""
+    store = FilesystemSessionStore(tmp_path / "sessions")
+    await store.append(
+        _turn(
+            "t1",
+            0,
+            {"input_tokens": 9_000, "output_tokens": 10, "last_request_input_tokens": 4_321},
+        )
+    )
+
+    text = (await UsageStatsService(session_store=store).build_usage_response(_usage_event())).text
+
+    assert "  Context: 4,321\n" in text
+    assert "Compactions" not in text
+
+
+@pytest.mark.asyncio
+async def test_compactions_line_counts_summaries_and_resets_stale_context(tmp_path: Path) -> None:
+    """Compactions used/max counts summary records; a compaction after the last turn
+    makes the stored (pre-compaction) context size unknown until the next turn."""
+    store = FilesystemSessionStore(tmp_path / "sessions")
+    usage = {"input_tokens": 5_000, "output_tokens": 10, "last_request_input_tokens": 390_000}
+    await store.append(_turn("t1", 0, usage))
+    await store.append([_compaction_summary(2, datetime.now(UTC))])
+    service = _service(store)
+
+    text = (await service.build_usage_response(_usage_event())).text
+
+    assert "  Compactions: 1/10" in text
+    assert "  Context: unknown" in text
+
+    await store.append(
+        _turn(
+            "t2",
+            3,
+            {"input_tokens": 60_000, "output_tokens": 10, "last_request_input_tokens": 60_000},
+        )
+    )
+    text = (await service.build_usage_response(_usage_event())).text
+
+    assert "  Context: 60,000 / 400,000 (15%)" in text
+    assert "  Compactions: 1/10" in text
