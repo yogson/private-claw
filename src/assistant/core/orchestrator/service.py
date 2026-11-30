@@ -64,6 +64,7 @@ from assistant.core.orchestrator.payloads import (
 from assistant.core.orchestrator.persistence import (
     persist_turn_failed,
     persist_turn_initial,
+    persist_turn_started,
     persist_turn_terminal,
     persist_turn_terminal_failed,
 )
@@ -508,6 +509,13 @@ class Orchestrator:
             capability_edit_service=self._capability_edit_service,
         )
         try:
+            await self._persist_turn_start(
+                session_id=session_id,
+                turn_id=turn_id,
+                user_content=user_content,
+                attachments=attachments,
+                user_id=user_id,
+            )
             response_text, new_msgs, usage = await adapter.run_turn(
                 messages=msg_dicts,
                 deps=deps,
@@ -812,6 +820,39 @@ class Orchestrator:
                 )
             raise
 
+    async def _persist_turn_start(
+        self,
+        *,
+        session_id: str,
+        turn_id: str,
+        user_content: str,
+        attachments: list[AttachmentMeta],
+        user_id: str | None,
+    ) -> None:
+        """Write the turn's user message before the model runs (never raises).
+
+        A crash, hang or restart mid-turn then does not lose it: replay shows the turn
+        as interrupted. This turn's replay and compaction ran before, so its own request
+        does not see the message twice. If this write fails, the end-of-turn writers
+        still persist the message.
+        """
+        try:
+            await persist_turn_started(
+                self._store.sessions,
+                session_id=session_id,
+                turn_id=turn_id,
+                user_text=user_content,
+                attachments=[a.model_dump() for a in attachments],
+                user_id=user_id,
+            )
+        except Exception:
+            logger.warning(
+                "orchestrator.turn_start_persist_failed",
+                session_id=session_id,
+                turn_id=turn_id,
+                exc_info=True,
+            )
+
     async def _run_turn(
         self,
         event: OrchestratorEvent,
@@ -1084,9 +1125,10 @@ class Orchestrator:
     ) -> str | None:
         """Return a warning string if the most-recent turn references unavailable tools.
 
-        Only the most recently completed turn is inspected.  ``build_replay``
-        returns only complete turns, so the last record's ``turn_id`` identifies
-        that turn.  If the last turn had no tool calls (e.g. a plain-text reply
+        Only the most recent replayed turn is inspected.  ``build_replay``
+        returns whole turns (complete ones, and interrupted ones with their user
+        message), so the last record's ``turn_id`` identifies that turn.
+        If the last turn had no tool calls (e.g. a plain-text reply
         after a capability change), the check short-circuits: the model has
         already adapted and must not be blocked.
 
@@ -1188,8 +1230,9 @@ class Orchestrator:
         """Recap the session's dialogue in a few lines (the /wtf command).
 
         Deliberately lock-free: reads a snapshot via ``read_session`` instead of
-        resuming the session, so it answers while a turn is in flight (the in-flight
-        turn is not yet persisted, so it is not covered). Never writes to the session.
+        resuming the session, so it answers while a turn is in flight (only the in-flight
+        turn's user message is persisted yet, so its reply is not covered). Never writes
+        to the session.
 
         Returns None when recap is disabled or there is no dialogue to recap (no LLM
         call). LLM errors propagate to the caller.

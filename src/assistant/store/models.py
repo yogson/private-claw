@@ -28,6 +28,10 @@ class SessionRecordType(StrEnum):
 # turns (value: {"dropped_turns": int, "dropped_records": int}). Never persisted.
 REPLAY_GAP_PAYLOAD_KEY = "replay_gap"
 
+# Payload key (value: True) of the synthetic assistant_message that replay appends to a turn
+# whose user message has no recorded reply because the turn never ended. Never persisted.
+REPLAY_INTERRUPTED_PAYLOAD_KEY = "replay_interrupted"
+
 
 class TurnTerminalStatus(StrEnum):
     """Terminal status values for turn completion."""

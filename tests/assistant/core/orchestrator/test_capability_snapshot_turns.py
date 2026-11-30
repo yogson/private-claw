@@ -138,7 +138,8 @@ def _orchestrator(
 
 
 def _prompt_trace(store: MagicMock) -> dict[str, Any]:
-    records = store.sessions.append.call_args_list[0].args[0]
+    # call 0 is the turn-start user message, call 1 the end-of-turn records.
+    records = store.sessions.append.call_args_list[1].args[0]
     (summary,) = [r for r in records if r.record_type == SessionRecordType.TURN_SUMMARY]
     trace: dict[str, Any] = summary.payload["capability_audit"]["prompt_trace"]
     return trace

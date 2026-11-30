@@ -21,6 +21,64 @@ from assistant.store.models import (
 FAILED_TURN_PLACEHOLDER = "[Request failed]"
 
 
+def _user_message_record(
+    *,
+    session_id: str,
+    turn_id: str,
+    user_text: str,
+    attachments: list[dict[str, Any]] | None,
+    user_id: str | None,
+    timestamp: datetime,
+    sequence: int = 0,
+) -> SessionRecord:
+    """The turn's user_message record. Its ``event_id`` is the ``turn_id``, so the store
+    keeps only the first one written for a turn (see ``persist_turn_started``)."""
+    payload = UserMessagePayload(
+        message_id=f"msg-{turn_id}-user",
+        content=user_text,
+        attachments=attachments or [],
+        source_event_id=turn_id,
+        user_id=user_id,
+    )
+    return SessionRecord(
+        session_id=session_id,
+        sequence=sequence,
+        event_id=turn_id,
+        turn_id=turn_id,
+        timestamp=timestamp,
+        record_type=SessionRecordType.USER_MESSAGE,
+        payload=payload.model_dump(),
+    )
+
+
+async def persist_turn_started(
+    sessions: SessionStoreInterface,
+    *,
+    session_id: str,
+    turn_id: str,
+    user_text: str,
+    attachments: list[dict[str, Any]] | None = None,
+    user_id: str | None = None,
+) -> None:
+    """Persist the turn's user message before the model runs (in-flight turn record).
+
+    A turn that crashes, hangs or is killed by a restart keeps the user's message in the
+    session: replay shows a turn without a terminal (or with the startup-recovery
+    ``interrupted`` terminal) as interrupted. The end-of-turn writers (``persist_turn_initial``,
+    ``persist_turn_failed``) write the same record again; the store skips it by
+    ``event_id``, so a turn has exactly one user message, at the sequence it started.
+    """
+    record = _user_message_record(
+        session_id=session_id,
+        turn_id=turn_id,
+        user_text=user_text,
+        attachments=attachments,
+        user_id=user_id,
+        timestamp=datetime.now(UTC),
+    )
+    await sessions.append([record])
+
+
 async def persist_turn_initial(
     sessions: SessionStoreInterface,
     config: RuntimeConfig,
@@ -39,23 +97,14 @@ async def persist_turn_initial(
     TOOL_RESULT records in chronological order.
     """
     now = datetime.now(UTC)
-    user_msg_id = f"msg-{turn_id}-user"
-    user_payload = UserMessagePayload(
-        message_id=user_msg_id,
-        content=user_text,
-        attachments=attachments or [],
-        source_event_id=turn_id,
-        user_id=user_id,
-    )
     records: list[SessionRecord] = [
-        SessionRecord(
+        _user_message_record(
             session_id=session_id,
-            sequence=0,
-            event_id=turn_id,
             turn_id=turn_id,
+            user_text=user_text,
+            attachments=attachments,
+            user_id=user_id,
             timestamp=now,
-            record_type=SessionRecordType.USER_MESSAGE,
-            payload=user_payload.model_dump(),
         ),
     ]
     records.extend(assistant_records)
@@ -129,25 +178,17 @@ async def persist_turn_failed(
     """
     now = datetime.now(UTC)
     next_seq = await sessions.get_next_sequence(session_id)
-    user_msg_id = f"msg-{turn_id}-user"
     assistant_msg_id = f"msg-{turn_id}-assistant"
-    user_payload = UserMessagePayload(
-        message_id=user_msg_id,
-        content=user_text,
-        attachments=[],
-        source_event_id=turn_id,
-        user_id=user_id,
-    )
     content = assistant_content if assistant_content is not None else FAILED_TURN_PLACEHOLDER
     records: list[SessionRecord] = [
-        SessionRecord(
+        _user_message_record(
             session_id=session_id,
-            sequence=next_seq,
-            event_id=turn_id,
             turn_id=turn_id,
+            user_text=user_text,
+            attachments=None,
+            user_id=user_id,
             timestamp=now,
-            record_type=SessionRecordType.USER_MESSAGE,
-            payload=user_payload.model_dump(),
+            sequence=next_seq,
         ),
         SessionRecord(
             session_id=session_id,

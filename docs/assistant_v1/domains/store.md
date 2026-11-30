@@ -106,10 +106,8 @@ Invariants:
 `replay_for_turn(session_id, budget, token_budget=None)` reconstructs model-facing history:
 - include newest applicable `system_message` policy scope;
 - include ordered `user_message`, `assistant_message`, `assistant_tool_call`, `tool_result`;
-- include only turns with terminal record when available;
-- for interrupted turns:
-  - either synthesize terminal closure (`turn_terminal=status=interrupted`) during recovery,
-  - or exclude incomplete suffix from model-facing replay until repaired.
+- include turns with a terminal record, and unfinished turns that have a `user_message` (the orchestrator persists it at turn start, before the model call; the rest of the turn is written when it ends);
+- for interrupted turns (no terminal yet, or `turn_terminal=status=interrupted` synthesized by startup recovery) without an `assistant_message`: keep the `user_message` and append a synthetic `assistant_message` marker (payload key `replay_interrupted`, never persisted) saying the turn did not complete; the marker text is the same before and after recovery, so the replayed prefix does not change;
 - enforce context budget by dropping oldest complete turns first: `budget` caps the record count, `token_budget` caps the estimated tokens (model-facing chars / 2 + 8 per record); compaction summaries and the system message are never dropped for the token budget. Over the token budget, turns are dropped down to 75% of it (low watermark, `REPLAY_TOKEN_LOW_WATERMARK`) and the cut is recomputed turn by turn from the records, so it stays put until the visible turns exceed the budget again (stable prefix for the prompt cache). The orchestrator replays with `compaction.replay_token_budget` (empty = min(2 x `token_threshold`, 600000); an explicit value must be in `token_threshold`..600000, and `token_threshold` itself <= 600000) and a 5000-record safety cap;
 - when turns are dropped, insert a synthetic gap-marker `user_message` (payload key `replay_gap` with dropped turn/record/estimated-token counts) between the compaction summaries and the visible tail; the orchestrator uses it to force compaction of the dropped (never summarized) turns before the turn.
 
