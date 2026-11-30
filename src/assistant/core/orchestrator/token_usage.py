@@ -40,13 +40,26 @@ async def calculate_session_total_tokens(
     if records is None:
         records = await session_store.read_session(session_id)
 
-    last_usage: dict[str, object] = {}
-    last_sequence = -1
-    for r in records:
-        if r.record_type == SessionRecordType.ASSISTANT_MESSAGE:
-            usage = r.payload.get("usage")
-            if isinstance(usage, dict) and r.sequence > last_sequence:
-                last_sequence = r.sequence
-                last_usage = usage
-    context_tokens = last_usage.get("last_request_input_tokens")
+    last = latest_usage_record(records)
+    if last is None:
+        return 0
+    context_tokens = (last.payload.get("usage") or {}).get("last_request_input_tokens")
     return int(context_tokens) if isinstance(context_tokens, int) else 0
+
+
+def latest_usage_record(records: list[SessionRecord]) -> SessionRecord | None:
+    """Return the ``ASSISTANT_MESSAGE`` record with the highest ``sequence`` that has usage.
+
+    Only main-agent turns are persisted as assistant messages (delegation feedback
+    turns included: they run the same agent); summarizer and recap calls are not
+    stored in the session, so they never become the latest record.
+    """
+    latest: SessionRecord | None = None
+    for r in records:
+        if r.record_type != SessionRecordType.ASSISTANT_MESSAGE:
+            continue
+        if isinstance(r.payload.get("usage"), dict) and (
+            latest is None or r.sequence > latest.sequence
+        ):
+            latest = r
+    return latest
