@@ -8,13 +8,15 @@ Replaces manual provider tool protocol handling with Agent-managed tool loop.
 import asyncio
 import contextlib
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 import structlog
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import (
+    CachePoint,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -22,6 +24,8 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
     ToolReturnPart,
+    UserContent,
+    UserPromptPart,
 )
 
 from assistant.agent.ask_question_extractor import _extract_pending_ask_question
@@ -193,6 +197,8 @@ def _cache_settings(model: str, model_config: ModelConfig) -> dict[str, Any]:
     (tool loop) and the next turn read the replayed history from cache instead of
     paying full input price for it. It takes 1 of Anthropic's 4 breakpoint slots;
     pydantic-ai trims excess explicit message breakpoints to stay within the limit.
+    ``run_turn`` adds the 4th, on the last replayed user prompt, for cross-turn hits
+    (see ``_with_history_cache_point``).
 
     Returns no settings for non-Anthropic models.
     """
@@ -205,6 +211,42 @@ def _cache_settings(model: str, model_config: ModelConfig) -> dict[str, Any]:
     if model_config.prompt_cache_history:
         settings["anthropic_cache"] = model_config.prompt_cache_history_ttl
     return settings
+
+
+def _with_history_cache_point(
+    history: list[ModelMessage], ttl: Literal["5m", "1h"]
+) -> list[ModelMessage]:
+    """Return *history* with an explicit cache breakpoint after its last user prompt.
+
+    The automatic breakpoint (``anthropic_cache``) of a turn's first request sits on
+    that turn's user prompt, so it writes a cache entry for "prefix + user prompt".
+    The next turn replays the same prefix and the same user prompt, followed by the
+    turn's replayed body (tool calls/results; thinking dropped, texts merged), which
+    differs from what the model saw during the turn. Anthropic looks back only ~20
+    blocks from a breakpoint for an earlier entry, so after a turn with ~7-9+ tool
+    rounds the next turn's automatic breakpoint finds nothing and the whole history is
+    written again at the cache-write price. A breakpoint on the last replayed user
+    prompt lands exactly on the entry the previous turn wrote: the next turn reads
+    the history up to there and writes only the last turn's body.
+
+    It takes the 4th breakpoint slot (system prompt, tool definitions, automatic).
+    The marked message is copied; *history* itself is not modified.
+    """
+    for index in range(len(history) - 1, -1, -1):
+        message = history[index]
+        if not isinstance(message, ModelRequest):
+            continue
+        for part_index in range(len(message.parts) - 1, -1, -1):
+            part = message.parts[part_index]
+            if not isinstance(part, UserPromptPart):
+                continue
+            content: list[UserContent] = (
+                [part.content] if isinstance(part.content, str) else list(part.content)
+            )
+            parts = list(message.parts)
+            parts[part_index] = replace(part, content=[*content, CachePoint(ttl=ttl)])
+            return [*history[:index], replace(message, parts=parts), *history[index + 1 :]]
+    return history
 
 
 def _create_agent(
@@ -310,9 +352,12 @@ class PydanticAITurnAdapter:
                 *history,
             ]
         run_model = effective_model or self._model_id
+        cache_settings = _cache_settings(run_model, self._model_config)
+        if "anthropic_cache" in cache_settings:
+            history = _with_history_cache_point(history, cache_settings["anthropic_cache"])
         model_settings: dict[str, Any] = {
             "max_tokens": self._max_tokens,
-            **_cache_settings(run_model, self._model_config),
+            **cache_settings,
         }
         async with self._agent.iter(  # type: ignore[call-overload]
             user_prompt,

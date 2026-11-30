@@ -5,7 +5,11 @@ from pathlib import Path
 
 import pytest
 
-from assistant.store.filesystem.replay import build_replay, estimate_record_tokens
+from assistant.store.filesystem.replay import (
+    REPLAY_TOKEN_LOW_WATERMARK,
+    build_replay,
+    estimate_record_tokens,
+)
 from assistant.store.filesystem.session import FilesystemSessionStore
 from assistant.store.models import (
     REPLAY_GAP_PAYLOAD_KEY,
@@ -525,24 +529,85 @@ def test_tool_heavy_turns_beyond_50_records_replay_within_token_budget() -> None
 
 
 def test_token_budget_drops_oldest_turns_by_estimated_tokens() -> None:
-    # 4 results x 10k chars: ~20k estimated tokens per turn; 5 turns fit 110k.
+    # 4 results x 10k chars: ~20k estimated tokens per turn; 5 turns fit 110k, but over
+    # the budget replay drops down to the low watermark (82.5k): 4 turns stay.
     records = _tool_session(turns=8, result_chars=10_000)
     per_turn = sum(estimate_record_tokens(r) for r in _tool_turn(10, "turn0", 10_000))
     assert 20_000 < per_turn < 22_000
     result = build_replay(records, budget=5000, token_budget=110_000)
 
-    assert _visible_turns(result) == ["turn3", "turn4", "turn5", "turn6", "turn7"]
+    assert _visible_turns(result) == ["turn4", "turn5", "turn6", "turn7"]
     gap = next(r for r in result if REPLAY_GAP_PAYLOAD_KEY in r.payload)
     stats = gap.payload[REPLAY_GAP_PAYLOAD_KEY]
-    assert stats["dropped_turns"] == 3
-    assert stats["dropped_records"] == 30
-    assert stats["dropped_tokens"] > 3 * 20_000
+    assert stats["dropped_turns"] == 4
+    assert stats["dropped_records"] == 40
+    assert stats["dropped_tokens"] > 4 * 20_000
     # Order: system, summary, gap marker, visible tail.
     assert result[0].record_type == SessionRecordType.SYSTEM_MESSAGE
     assert result[1].record_type == SessionRecordType.COMPACTION_SUMMARY
     assert result[2] is gap
     kept_tokens = sum(estimate_record_tokens(r) for r in result if r is not gap)
-    assert kept_tokens <= 110_000
+    assert kept_tokens <= 110_000 * REPLAY_TOKEN_LOW_WATERMARK
+
+
+def _grow_session(turns: int, result_chars: int, token_budget: int) -> list[list[SessionRecord]]:
+    """Replay after each turn of a session that grows by one tool-heavy turn at a time."""
+    records = [_system(0), _summary(1)]
+    replays = []
+    for i in range(turns):
+        records += _tool_turn(10 + 20 * i, f"turn{i}", result_chars)
+        replays.append(build_replay(list(records), budget=5000, token_budget=token_budget))
+    return replays
+
+
+def _has_gap(replay: list[SessionRecord]) -> bool:
+    return any(REPLAY_GAP_PAYLOAD_KEY in r.payload for r in replay)
+
+
+def _replay_tokens(replay: list[SessionRecord]) -> int:
+    return sum(estimate_record_tokens(r) for r in replay if REPLAY_GAP_PAYLOAD_KEY not in r.payload)
+
+
+def test_trimmed_replay_keeps_its_prefix_for_the_next_turns() -> None:
+    # ~2.1k estimated tokens per turn, 40k budget: over it, replay drops down to 30k,
+    # which leaves room for ~4 more turns before the cut has to move again.
+    replays = _grow_session(turns=40, result_chars=1_000, token_budget=40_000)
+    first_trim = next(i for i, r in enumerate(replays) if _has_gap(r))
+    assert first_trim > 0
+
+    cuts = [_visible_turns(r)[0] for r in replays[first_trim:]]
+    for previous, current in zip(replays[first_trim:], replays[first_trim + 1 :], strict=False):
+        assert _replay_tokens(current) <= 40_000
+        if _visible_turns(current)[0] == _visible_turns(previous)[0]:
+            # Same cut: the previous replay (gap marker included) is an exact prefix,
+            # so a prompt cache of it is still valid.
+            assert current[: len(previous)] == previous
+    # Each cut position holds for several turns instead of moving on every turn.
+    runs = [cuts.count(cut) for cut in dict.fromkeys(cuts)]
+    assert len(runs) >= 3
+    assert all(run >= 3 for run in runs[:-1])
+
+
+def test_trim_after_first_overflow_lands_at_low_watermark_then_holds() -> None:
+    replays = _grow_session(turns=30, result_chars=1_000, token_budget=40_000)
+    first = next(i for i, r in enumerate(replays) if _has_gap(r))
+    # Before the first overflow nothing is dropped; at it, replay drops to <= 30k.
+    assert _visible_turns(replays[first - 1])[0] == "turn0"
+    assert _replay_tokens(replays[first]) <= 40_000 * REPLAY_TOKEN_LOW_WATERMARK
+    # The next three turns keep the same first visible turn and the same gap marker.
+    for nxt in replays[first + 1 : first + 4]:
+        assert _visible_turns(nxt)[0] == _visible_turns(replays[first])[0]
+        assert nxt[: len(replays[first])] == replays[first]
+
+
+def test_low_watermark_never_drops_the_newest_turn_on_its_own() -> None:
+    small = _tool_turn(10, "turn0", 400)  # ~1k tokens
+    big = _tool_turn(30, "turn1", 4_000)  # ~8k tokens: above the 7.5k watermark
+    records = [_system(0), _summary(1), *small, *big]
+    budget = sum(estimate_record_tokens(r) for r in [_system(0), _summary(1), *big]) + 500
+    assert sum(estimate_record_tokens(r) for r in big) > budget * REPLAY_TOKEN_LOW_WATERMARK
+    result = build_replay(records, budget=5000, token_budget=budget)
+    assert _visible_turns(result) == ["turn1"]
 
 
 def test_token_budget_never_drops_summaries() -> None:
@@ -574,4 +639,4 @@ async def test_replay_for_turn_applies_token_budget(
 ) -> None:
     await session_store.append_raw(_tool_session(turns=8, result_chars=10_000))
     result = await session_store.replay_for_turn("s1", 5000, token_budget=110_000)
-    assert _visible_turns(result) == ["turn3", "turn4", "turn5", "turn6", "turn7"]
+    assert _visible_turns(result) == ["turn4", "turn5", "turn6", "turn7"]
