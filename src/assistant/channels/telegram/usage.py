@@ -28,9 +28,61 @@ _DEFAULT_MODEL_REF = "claude-sonnet-4-5"
 
 @dataclass
 class _UsageBucket:
-    input_tokens: int
-    output_tokens: int
-    cost_usd: float
+    """Running totals for one /usage block.
+
+    ``input_tokens`` is the total input and includes the cache tokens, so
+    ``input_tokens == new + cache_read + cache_write`` for consistent records.
+    ``cache_write_1h`` is the part of ``cache_write`` with a one-hour TTL.
+    """
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+    cache_read: int = 0
+    cache_write: int = 0
+    cache_write_1h: int = 0
+
+    def add(
+        self,
+        in_tok: int,
+        out_tok: int,
+        cost: float,
+        cache_read: int = 0,
+        cache_write: int = 0,
+        cache_write_1h: int = 0,
+    ) -> None:
+        self.input_tokens += in_tok
+        self.output_tokens += out_tok
+        self.cost_usd += cost
+        self.cache_read += cache_read
+        self.cache_write += cache_write
+        self.cache_write_1h += cache_write_1h
+
+    def merge(self, other: "_UsageBucket") -> None:
+        self.add(
+            other.input_tokens,
+            other.output_tokens,
+            other.cost_usd,
+            other.cache_read,
+            other.cache_write,
+            other.cache_write_1h,
+        )
+
+    @property
+    def new_input(self) -> int:
+        """Uncached input: total input minus cache reads and writes."""
+        return max(0, self.input_tokens - self.cache_read - self.cache_write)
+
+
+def _input_line(bucket: _UsageBucket) -> str:
+    """``Input`` line: uncached / cache read / cache write split of the input tokens."""
+    write = f"{bucket.cache_write:,} cache write"
+    if bucket.cache_write_1h:
+        write += f" ({bucket.cache_write_1h:,} 1h)"
+    line = f"  Input: {bucket.new_input:,} new · {bucket.cache_read:,} cache read · {write}"
+    if bucket.input_tokens > 0:
+        line += f" ({bucket.cache_read / bucket.input_tokens:.0%} from cache)"
+    return line
 
 
 def _parse_session_chat_id(session_id: str) -> int | None:
@@ -317,18 +369,19 @@ class UsageStatsService:
         path = _archive_path(self._archive_dir, user_id)
         await file_append_lines(path, lines)
 
-    def _read_archive(self, user_id: str) -> list[tuple[date, int, int, float, bool]]:
+    def _read_archive(self, user_id: str) -> list[tuple[date, _UsageBucket, bool]]:
         """Read archived usage for user.
 
-        Returns list of (date, in_tok, out_tok, cost, unpriced); ``unpriced`` marks
-        rows archived with a null cost (the turn could not be priced).
+        Returns list of (date, usage, unpriced), one single-row bucket each;
+        ``unpriced`` marks rows archived with a null cost (the turn could not be
+        priced). Rows archived before the cache split carry no cache fields (read as 0).
         """
         if self._archive_dir is None:
             return []
         path = _archive_path(self._archive_dir, user_id)
         if not path.exists():
             return []
-        result: list[tuple[date, int, int, float, bool]] = []
+        result: list[tuple[date, _UsageBucket, bool]] = []
         for line in path.read_text().strip().split("\n"):
             if not line.strip():
                 continue
@@ -344,7 +397,16 @@ class UsageStatsService:
                 out_tok = int(data.get("output_tokens") or 0)
                 raw_cost = data.get("cost_usd")
                 cost = float(raw_cost or 0)
-                result.append((rec_date, in_tok, out_tok, cost, raw_cost is None))
+                row = _UsageBucket()
+                row.add(
+                    in_tok,
+                    out_tok,
+                    cost,
+                    int(data.get("cache_read_tokens") or 0),
+                    int(data.get("cache_write_tokens") or 0),
+                    int(data.get("cache_write_1h_tokens") or 0),
+                )
+                result.append((rec_date, row, raw_cost is None))
             except (json.JSONDecodeError, ValueError, TypeError):
                 continue
         return result
@@ -357,9 +419,9 @@ class UsageStatsService:
         today = now.date()
         month_start = date(today.year, today.month, 1)
 
-        session_bucket = _UsageBucket(0, 0, 0.0)
-        day_bucket = _UsageBucket(0, 0, 0.0)
-        month_bucket = _UsageBucket(0, 0, 0.0)
+        session_bucket = _UsageBucket()
+        day_bucket = _UsageBucket()
+        month_bucket = _UsageBucket()
         # Turns counted in a bucket below whose cost is unknown (counted as $0).
         unpriced_turns = 0
         unpriced: dict[str, str] = {}
@@ -399,49 +461,35 @@ class UsageStatsService:
                     sid == session_id or (rec_date is not None and rec_date >= month_start)
                 ):
                     unpriced_turns += 1
+                cache = (
+                    int(usage.get("cache_read_tokens") or 0),
+                    int(usage.get("cache_write_tokens") or 0),
+                    int(usage.get("cache_write_1h_tokens") or 0),
+                )
                 if sid == session_id:
-                    session_bucket = _UsageBucket(
-                        session_bucket.input_tokens + in_tok,
-                        session_bucket.output_tokens + out_tok,
-                        session_bucket.cost_usd + cost,
-                    )
+                    session_bucket.add(in_tok, out_tok, cost, *cache)
                 if rec_date is not None:
                     if rec_date == today:
-                        day_bucket = _UsageBucket(
-                            day_bucket.input_tokens + in_tok,
-                            day_bucket.output_tokens + out_tok,
-                            day_bucket.cost_usd + cost,
-                        )
+                        day_bucket.add(in_tok, out_tok, cost, *cache)
                     if rec_date >= month_start:
-                        month_bucket = _UsageBucket(
-                            month_bucket.input_tokens + in_tok,
-                            month_bucket.output_tokens + out_tok,
-                            month_bucket.cost_usd + cost,
-                        )
+                        month_bucket.add(in_tok, out_tok, cost, *cache)
 
         _log_unpriced(unpriced, "usage")
 
-        for rec_date, in_tok, out_tok, cost, row_unpriced in self._read_archive(user_id):
+        for rec_date, row, row_unpriced in self._read_archive(user_id):
             if row_unpriced and rec_date >= month_start:
                 unpriced_turns += 1
             if rec_date == today:
-                day_bucket = _UsageBucket(
-                    day_bucket.input_tokens + in_tok,
-                    day_bucket.output_tokens + out_tok,
-                    day_bucket.cost_usd + cost,
-                )
+                day_bucket.merge(row)
             if rec_date >= month_start:
-                month_bucket = _UsageBucket(
-                    month_bucket.input_tokens + in_tok,
-                    month_bucket.output_tokens + out_tok,
-                    month_bucket.cost_usd + cost,
-                )
+                month_bucket.merge(row)
 
         lines = [
             "*Usage statistics*",
             "",
             "*Current session*",
             f"  Tokens: {session_bucket.input_tokens} in / {session_bucket.output_tokens} out",
+            _input_line(session_bucket),
             f"  Cost: ${session_bucket.cost_usd:.4f}",
             *_context_lines(
                 session_records, self._compaction_token_threshold, self._max_compactions
@@ -449,10 +497,12 @@ class UsageStatsService:
             "",
             "*Today (UTC)*",
             f"  Tokens: {day_bucket.input_tokens} in / {day_bucket.output_tokens} out",
+            _input_line(day_bucket),
             f"  Cost: ${day_bucket.cost_usd:.4f}",
             "",
             "*This month (UTC)*",
             f"  Tokens: {month_bucket.input_tokens} in / {month_bucket.output_tokens} out",
+            _input_line(month_bucket),
             f"  Cost: ${month_bucket.cost_usd:.4f}",
         ]
         if unpriced_turns:
