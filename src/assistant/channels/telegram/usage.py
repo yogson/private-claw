@@ -23,7 +23,7 @@ from assistant.store.models import SessionRecord, SessionRecordType
 logger = structlog.get_logger(__name__)
 
 _DEFAULT_PROVIDER = "anthropic"
-_DEFAULT_MODEL_REF = "claude-sonnet-4-5"
+_DEFAULT_MODEL_REF = "claude-sonnet-5-5"
 
 
 @dataclass
@@ -260,7 +260,7 @@ class UsageStatsService:
         self,
         session_store: SessionStoreInterface,
         archive_dir: Path | None = None,
-        default_model_id: str = "claude-sonnet-4-5",
+        default_model_id: str = "claude-sonnet-5-5",
         compaction_token_threshold: int | None = None,
         max_compactions: int | None = None,
     ) -> None:
