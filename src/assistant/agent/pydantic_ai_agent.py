@@ -333,7 +333,7 @@ class PydanticAITurnAdapter:
         Raises TurnCancelledWithPartial (subclass of CancelledError) if cancelled,
         carrying whatever messages were captured before the cancellation.
         """
-        from pydantic_ai._agent_graph import CallToolsNode
+        from pydantic_ai import CallToolsNode
 
         if not messages:
             return "", [], None
