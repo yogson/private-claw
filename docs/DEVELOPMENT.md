@@ -279,15 +279,18 @@ Setup:
 2. Run `make telegram-login`. Enter your phone number, the login code Telegram sends
    you, and your 2FA password if you have one. The account must be in the Telegram
    `allowlist`. The command prints the session string as a
-   `ASSISTANT_CHANNEL_TELEGRAM_MTPROTO_SESSION_STRING=...` line.
+   `ASSISTANT_CHANNEL_TELEGRAM_MTPROTO_SESSION_STRING=...` line. Its "Add this line to
+   `.env`" hint applies to a single instance only; with `instances.yaml` put the value
+   into the instance's `env:` instead (step 3).
 3. Set the session string:
    - **Single instance** (no `instances.yaml`, started with `make start`): add that line
      to `.env`, or set `mtproto_session_string` in the gitignored local config dir, e.g.
      `config.local/channel.telegram.yaml`.
-   - **Several instances** (`make up`): do **not** put it in `.env`. Every instance loads
-     `.env` through `load_dotenv()`, so all Telegram-enabled instances would connect with
-     the same session and Telegram would invalidate it (`AUTH_KEY_DUPLICATED`). Set it in
-     the `env:` block of the one instance in `config.local/instances.yaml`, and quote the
+   - **Several instances** (`make up`): do **not** put it in `.env`, and do **not** put
+     `mtproto_session_string` in the shared `config.local/channel.telegram.yaml` either:
+     every instance reads both files, so all Telegram-enabled instances would connect
+     with the same session and Telegram would invalidate it (`AUTH_KEY_DUPLICATED`). Set
+     it in the `env:` block of the one instance in `config.local/instances.yaml`, and quote the
      value:
 
      ```yaml
@@ -296,7 +299,7 @@ Setup:
          port: 8001
          token_env: TG_BOT_TOKEN_RESEARCH
          env:
-           ASSISTANT_CHANNEL_TELEGRAM_MTPROTO_SESSION_STRING: "1BVtsOK...paste-the-string-here"
+           ASSISTANT_CHANNEL_TELEGRAM_MTPROTO_SESSION_STRING: "<session-string-from-make-telegram-login>"
      ```
 
      The instance `env:` values take precedence over `.env`: the launcher puts them into
@@ -306,13 +309,18 @@ Setup:
    The session string gives full access to your account. `config.local/` is gitignored,
    but keep the string out of other committed files and logs (the effective config
    redacts it). Revoke it in Telegram (Settings → Devices) if it leaks.
-4. Restart the app (`make up` / `make down` for the launcher). See "Verify" below.
+4. Restart the app: `make down && make up` for the launcher (`make down NAME=<name> &&
+   make up NAME=<name>` restarts one instance). See "Verify" below.
 
 To enable the relay on several instances, run `make telegram-login` once per instance
 and give each instance its own string in its own `env:` block. Never reuse a string.
 
 Each relay is bound to its instance's bot: only voice messages in your private chat with
-that instance's bot are transcribed. The other bots reply with the error notice.
+that instance's bot are transcribed. An instance without a session string has no relay
+and keeps the legacy voice path: the voice event goes to the agent with Telegram's inline
+transcript, or with a "could not extract voice text" placeholder if there is none. An
+instance with a relay replies with the error notice to the voice messages its relay does
+not handle.
 
 Verify per instance in its app log, `<data_dir>/logs/assistant-*.log`: `data/logs/` for
 the instance whose `data_dir` is `data`, `data/instances/<name>/logs/` for the others.
@@ -324,8 +332,13 @@ grep telegram.voice_relay data/instances/<name>/logs/assistant-*.log
 - `telegram.voice_relay.started`: the user client is connected.
 - `telegram.voice_relay.start_failed` with a `reason`: the relay could not start. The app
   still starts, and every voice message gets an error reply until the cause is fixed.
+  `reason=session_invalid`: the session is missing, revoked, duplicated or not in the
+  allowlist (not retried). `reason=unavailable`: a network or Telegram error (retried
+  every 30 s unless the log says otherwise).
 - `telegram.voice_relay.disabled` with `reason=missing_session_string`: `api_id` is set
   but this instance has no session string, so voice messages behave as before.
+  `reason=bot_token_without_bot_id`: the bot token has no parsable bot id, so the relay
+  stays off.
 
 To disable the relay on an instance, remove the session string from its `env:` block (or
 from `.env` in a single-instance setup) and restart.
