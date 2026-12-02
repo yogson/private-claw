@@ -54,16 +54,16 @@ def _runtime_config(allowlist: list[int]) -> RuntimeConfig:
     )
 
 
-def test_startup_calls_build_transcription_service_with_telegram_config() -> None:
+def test_startup_calls_build_voice_relay_with_telegram_config() -> None:
     """
-    Lifecycle test: verifies build_transcription_service is called with the
+    Lifecycle test: verifies build_voice_relay is called with the
     Telegram config during app startup when telegram is enabled.
     """
     config = _runtime_config(allowlist=[123456])
     mock_mem0_client = MagicMock()
     with (
         patch("assistant.api.lifespan.bootstrap_with_catalog", return_value=(config, _catalog())),
-        patch("assistant.api.lifespan.build_transcription_service") as mock_factory,
+        patch("assistant.api.lifespan.build_voice_relay", return_value=None) as mock_factory,
         patch("assistant.api.lifespan.run_polling", new_callable=AsyncMock) as mock_polling,
         patch("assistant.channels.telegram.adapter.TelegramAdapter.close", new_callable=AsyncMock),
         patch("assistant.memory.mem0.write.MemoryClient", mock_mem0_client),

@@ -1,7 +1,7 @@
 SHELL := /bin/bash
 .SHELLFLAGS := -o pipefail -c
 
-.PHONY: start stop up down status format lint install sync test
+.PHONY: start stop up down status format lint install sync test telegram-login
 
 install:
 	uv sync --all-extras
@@ -42,3 +42,8 @@ lint:
 
 test:
 	uv run pytest tests/ -v
+
+# One-off interactive login of the Telegram user account used for voice transcription
+# (Telegram Premium). Prints the session string for .env; see docs/DEVELOPMENT.md.
+telegram-login:
+	uv run python -m assistant.channels.telegram.ingestion.mtproto_login

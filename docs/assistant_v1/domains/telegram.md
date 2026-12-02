@@ -15,7 +15,7 @@ Define the Telegram interaction boundary for Personal AI Assistant v1, including
 - Receive and validate Telegram updates via long-polling (no webhook or public URL required).
 - Enforce user allowlist checks.
 - Normalize text, attachment, and voice events into internal event contracts.
-- For voice messages, invoke Telegram MTProto transcription worker synchronously and map successful output to `transcript_text` before orchestrator handoff.
+- For voice messages (when the MTProto user client is configured), transcribe them with Telegram Premium on the owner's account and resend the transcript into the chat as a text message; the voice update itself never reaches the orchestrator.
 - Send final assistant responses and operational notices to Telegram.
 - Support interactive Telegram UI elements (inline keyboards/buttons) for guided user flows.
 - Process callback query events from button clicks and map them to normalized events.
@@ -26,7 +26,7 @@ Define the Telegram interaction boundary for Personal AI Assistant v1, including
 
 - Telegram updates (delivered via long-polling).
 - Runtime channel configuration and allowlist.
-- Telegram voice message metadata and MTProto transcription worker result (`transcript_text` when available).
+- Telegram voice messages: the owner account's own outgoing voice messages to the bot, seen by the MTProto user client (voice transcription), and the bot-side voice updates (dropped while the feature is on).
 - Telegram callback query payloads from inline UI interactions.
 
 ## Outputs
@@ -202,12 +202,42 @@ the Telegram transport only.
 
 ## Voice Handling Strategy
 
-- v1 uses a dedicated Telegram MTProto transcription worker (Pyrogram/Telethon user client) to access Telegram built-in voice transcription.
-- Ingress flow is synchronous for voice messages: adapter requests transcription during intake and waits up to configured timeout.
-- On success, adapter writes `transcript_text` on the voice metadata model and passes normalized event downstream in the same turn.
-- On timeout, unsupported media, or permission/quota failures, adapter must continue intake with `transcript_text=null` and emit structured audit metadata.
-- Bot API remains the transport for normal bot ingress/egress; MTProto worker is used only for transcription requests/results.
-- No external speech-to-text infrastructure is introduced in v1 baseline.
+- Voice transcription uses Telegram's built-in transcription (Telegram Premium, MTProto
+  `messages.transcribeAudio`) on the owner's own account, through a Telethon user-session client
+  (`ingestion/voice_relay.py`, `ingestion/mtproto_worker.py`). No external speech-to-text service is used.
+- Enabled only when `mtproto_api_id`, `mtproto_api_hash` and `mtproto_session_string` (Telethon StringSession,
+  a secret from `make telegram-login`) are all set. Otherwise voice messages keep the legacy path: a
+  `user_voice_message` event with the inline transcript or a "could not extract voice text" fallback text.
+- Message ids: in private chats every account has its own message ids. The bot's Bot API `message_id` of a
+  voice message is not the user account's MTProto `msg_id`, and `transcribeAudio` needs the user-side
+  `(peer, msg_id)` (bots cannot call it at all). So the bot side does not request transcription. Instead:
+  1. The user client listens for the account's own outgoing voice messages in the private dialog with the bot
+     (`out`, private, peer = bot user id from the token prefix, message has a voice note). Text messages,
+     including the transcripts it sends itself, incoming messages and other chats are ignored. Each `msg_id`
+     is handled once.
+  2. It calls `transcribeAudio(peer, msg_id)` with its own ids. A `pending` result waits for the final
+     `updateTranscribedAudio` (partial updates are ignored) and repeats the request every 5 s as a fallback.
+     The whole wait is bounded by `transcription_timeout_seconds` (default 30).
+  3. It sends the transcript into the same dialog from the user's account (plain text, no parse mode; long
+     transcripts are split into ~4000-character messages, which the bot merges like any split long text).
+  4. The bot receives it as an ordinary text update from the allowed user, and it goes through the normal
+     text path to the orchestrator.
+- Bot side: while the feature is on, `TelegramAdapter` drops every voice update after the allowlist and
+  throttle checks (`telegram.adapter.voice_dropped`), so the voice never reaches the agent and nothing is
+  processed twice. If the user client is not ready (not connected, session missing/expired, account not
+  allowed), the bot replies with an error notice for that voice message instead.
+- Failure policy: no Premium or free trial used up (`PREMIUM_ACCOUNT_REQUIRED`), rate limit (flood wait),
+  missing/expired/revoked session, timeout, empty transcript, peer resolution or send failure: the bot replies
+  in the chat with a short plain-text error ("⚠️ Voice message not transcribed. ...") and nothing reaches the
+  agent. A revoked session marks the relay not ready.
+- Only the configured owner is served: on start the relay checks that the session's account is a user in the
+  Telegram allowlist; otherwise it stays not ready.
+- Lifecycle: the app lifespan starts the relay before polling and stops it on shutdown. It connects in the
+  background; a failed connection is logged (`telegram.voice_relay.start_failed`, with reason) and never blocks
+  or crashes startup. Each voice message gets its own trace id (`telegram.voice_relay.*` and
+  `telegram.transcription.*` events).
+- Bot API remains the transport for normal bot ingress/egress; the user client only transcribes and resends
+  the owner's voice messages.
 
 ## Table Rendering on the Entity Path
 
@@ -237,7 +267,7 @@ the Telegram transport only.
 - Single-user allowlist model in v1.
 - No direct business logic execution in adapter layer.
 - Multimodal handling must degrade gracefully if processing fails.
-- Telegram transcription worker requires user-client credentials (`api_id`, `api_hash`) and operational access to chats where voice messages are transcribed.
+- Voice transcription requires user-client credentials (`api_id`, `api_hash`), a user session string of the allowlisted owner account, and Telegram Premium (or the free transcription trial) on that account.
 - Callback payloads must be validated and protected against replay/tampering.
 - Native command menu bootstrap must be idempotent across restarts.
 

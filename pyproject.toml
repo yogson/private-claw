@@ -29,6 +29,7 @@ dependencies = [
     "claude-agent-sdk>=0.1.50",
     "fsrs>=6.3.1",
     "wcwidth>=0.2.13",
+    "telethon>=1.46.0",
 ]
 
 [dependency-groups]

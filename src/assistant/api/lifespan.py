@@ -21,8 +21,9 @@ from assistant.api.question_relay_handler import (
 )
 from assistant.api.utils import build_text_channel_response
 from assistant.channels.telegram import ChannelResponse, NormalizedEvent, TelegramAdapter
-from assistant.channels.telegram.ingestion.factory import build_transcription_service
+from assistant.channels.telegram.ingestion.factory import build_voice_relay
 from assistant.channels.telegram.ingestion.file_downloader import TelegramFileDownloader
+from assistant.channels.telegram.ingestion.voice_relay import MtprotoVoiceRelay
 from assistant.channels.telegram.polling import CancellationRegistry, run_polling
 from assistant.channels.telegram.usage import UsageStatsService
 from assistant.channels.telegram.verbose_state import VerboseStateService
@@ -130,6 +131,7 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     store: StoreFacade | None = None
     polling_task: asyncio.Task[None] | None = None
+    voice_relay: MtprotoVoiceRelay | None = None
     polling_stop = asyncio.Event()
 
     if runtime_config.telegram.enabled:
@@ -188,7 +190,9 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             snapshot=capability_catalog.current(),
         )
 
-        transcription_service = build_transcription_service(runtime_config.telegram)
+        # Voice transcription via Telegram Premium on the owner's account (MTProto user
+        # client); None unless api_id, api_hash and the user session are all configured.
+        voice_relay = build_voice_relay(runtime_config.telegram)
         active_session_context = ActiveSessionContextService(
             data_root / "runtime" / "active_session_context.json"
         )
@@ -208,7 +212,7 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
         adapter = TelegramAdapter(
             runtime_config.telegram,
-            transcription_service=transcription_service,
+            voice_relay=voice_relay,
             session_store=store.sessions,
             active_session_context=active_session_context,
             model_context=model_context,
@@ -289,6 +293,10 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await _notify_system_started(
             adapter, active_session_context, instance_name=runtime_config.app.instance_name
         )
+
+        if voice_relay is not None:
+            # Connects in the background; failures are logged, never fatal.
+            await voice_relay.start(adapter.send_notice)
 
         polling_task = asyncio.create_task(
             run_polling(
@@ -394,6 +402,8 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 polling_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await polling_task
+        if voice_relay is not None:
+            await voice_relay.stop()
         adapter = app.state.telegram_adapter
         if adapter is not None:
             await adapter.close()

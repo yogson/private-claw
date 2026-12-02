@@ -9,12 +9,15 @@ import asyncio
 
 import structlog
 
-from assistant.channels.telegram.ingestion.interfaces import TranscriptionWorkerInterface
+from assistant.channels.telegram.ingestion.interfaces import (
+    TranscriptionError,
+    TranscriptionFailure,
+    TranscriptionWorkerInterface,
+)
 
 logger = structlog.get_logger(__name__)
 
-_REASON_TIMEOUT = "timeout"
-_REASON_EMPTY = "empty_result"
+DEFAULT_TRANSCRIPTION_TIMEOUT_SECONDS = 30
 
 
 class VoiceTranscriptionService:
@@ -26,15 +29,19 @@ class VoiceTranscriptionService:
     always proceed regardless of transcription outcome.
     """
 
-    def __init__(self, worker: TranscriptionWorkerInterface, timeout_seconds: int = 10) -> None:
+    def __init__(
+        self,
+        worker: TranscriptionWorkerInterface,
+        timeout_seconds: float = DEFAULT_TRANSCRIPTION_TIMEOUT_SECONDS,
+    ) -> None:
         self._worker = worker
         self._timeout = timeout_seconds
 
     async def transcribe(
-        self, file_id: str, duration_seconds: int, trace_id: str
-    ) -> tuple[str | None, str | None]:
+        self, peer: object, msg_id: int, trace_id: str
+    ) -> tuple[str | None, TranscriptionFailure | None]:
         """
-        Attempt voice transcription with timeout.
+        Attempt voice transcription with timeout (covers a pending result too).
 
         Returns (transcript_text, None) on success.
         Returns (None, failure_reason) on timeout, empty result, or error.
@@ -42,39 +49,44 @@ class VoiceTranscriptionService:
         """
         try:
             transcript = await asyncio.wait_for(
-                self._worker.transcribe(file_id, duration_seconds),
+                self._worker.transcribe(peer, msg_id),
                 timeout=float(self._timeout),
             )
         except TimeoutError:
             logger.warning(
                 "telegram.transcription.timeout",
-                file_id=file_id,
+                msg_id=msg_id,
                 timeout_seconds=self._timeout,
                 trace_id=trace_id,
             )
-            return None, _REASON_TIMEOUT
-        except Exception as exc:
-            reason = f"error:{type(exc).__name__}"
+            return None, TranscriptionFailure.TIMEOUT
+        except TranscriptionError as exc:
             logger.warning(
                 "telegram.transcription.error",
-                file_id=file_id,
-                error=str(exc),
-                reason=reason,
+                msg_id=msg_id,
+                reason=exc.reason.value,
+                error=exc.detail,
                 trace_id=trace_id,
             )
-            return None, reason
+            return None, exc.reason
+        except Exception as exc:
+            logger.warning(
+                "telegram.transcription.error",
+                msg_id=msg_id,
+                reason=TranscriptionFailure.ERROR.value,
+                error=f"{type(exc).__name__}: {exc}",
+                trace_id=trace_id,
+            )
+            return None, TranscriptionFailure.ERROR
 
-        if not transcript:
-            logger.info(
-                "telegram.transcription.empty",
-                file_id=file_id,
-                trace_id=trace_id,
-            )
-            return None, _REASON_EMPTY
+        if transcript is None or not transcript.strip():
+            logger.info("telegram.transcription.empty", msg_id=msg_id, trace_id=trace_id)
+            return None, TranscriptionFailure.EMPTY
 
         logger.info(
             "telegram.transcription.success",
-            file_id=file_id,
+            msg_id=msg_id,
+            transcript_chars=len(transcript),
             trace_id=trace_id,
         )
-        return transcript, None
+        return transcript.strip(), None

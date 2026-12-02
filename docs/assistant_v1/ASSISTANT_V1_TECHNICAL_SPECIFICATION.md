@@ -212,11 +212,12 @@ Store facade component decomposition remains canonical:
 6. Observability/audit records emitted with correlation IDs.
 
 Telegram voice input note:
-- For v1, voice handling performs synchronous transcription via a Telegram MTProto user-client worker.
-- The channel adapter calls the worker during intake and maps successful result to `voice.transcript_text` before `INT_ORCH_EVENT_INPUT` handoff.
-- Bot API remains the inbound/outbound transport; transcription calls are MTProto-only.
+- Voice transcription uses Telegram Premium's built-in transcription through an MTProto user client (Telethon) logged in as the owner, used for transcription only.
+- In private chats message ids are per account, so the bot cannot request transcription by its Bot API `message_id`. The user client picks up the owner's own outgoing voice messages to the bot, transcribes them by its own `msg_id` (waiting for a pending result within `transcription_timeout_seconds`) and sends the transcript into the same chat from the owner's account.
+- The bot drops voice updates while the feature is on; the transcript arrives as an ordinary text message and becomes a normal `INT_ORCH_EVENT_INPUT` text event. The voice message never reaches the orchestrator.
+- If transcription fails (no Premium/quota, missing or expired session, timeout, empty transcript, send failure), the bot replies with a short error and no event reaches the orchestrator.
+- Enabled only when `mtproto_api_id`, `mtproto_api_hash` and `mtproto_session_string` are all set; otherwise the legacy voice event (inline transcript or fallback text) is kept.
 - No external speech-to-text service is required in baseline architecture.
-- If transcription fails/times out/is unsupported, event intake proceeds with `voice.transcript_text=null` and failure reason in channel metadata/audit logs.
 
 ### Session Lifecycle Policy
 
@@ -392,7 +393,7 @@ Configuration schema baseline:
 | File | Required Fields | Optional Fields | Example Defaults |
 |---|---|---|---|
 | `config/app.yaml` | `runtime_mode`, `data_root`, `timezone` | `log_level`, `logfire_token` | `runtime_mode=prod`, `timezone=UTC` |
-| `config/channel.telegram.yaml` | `bot_token`, `allowlist` | `poll_timeout_seconds`, `poll_interval_seconds`, `startup_drop_pending_updates`, `mtproto_api_id`, `mtproto_api_hash`, `transcription_timeout_seconds`, `throttle_max_per_minute` | `poll_timeout_seconds=30`, `poll_interval_seconds=0` |
+| `config/channel.telegram.yaml` | `bot_token`, `allowlist` | `poll_timeout_seconds`, `poll_interval_seconds`, `startup_drop_pending_updates`, `mtproto_api_id`, `mtproto_api_hash`, `mtproto_session_string` (secret, env `ASSISTANT_CHANNEL_TELEGRAM_MTPROTO_SESSION_STRING`), `transcription_timeout_seconds`, `throttle_max_per_minute` | `poll_timeout_seconds=30`, `poll_interval_seconds=0`, `transcription_timeout_seconds=30` |
 | `config/model.yaml` | `default_model_id`, `model_allowlist` | `quality_routing`, `max_tokens_default`, `prompt_cache_history`, `prompt_cache_history_ttl` | `quality_routing=quality_first`, `prompt_cache_history=true`, `prompt_cache_history_ttl=5m` |
 | `config/capabilities.yaml` | `allowed_capabilities` | `denied_capabilities`, `command_allowlist` | `denied_capabilities=[]` |
 | `config/mcp_servers.yaml` | `servers` | `defaults`, `timeouts` | `defaults.enabled=true` |
