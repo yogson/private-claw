@@ -40,12 +40,14 @@ class FakeTelethonClient:
         authorized: bool = True,
         me_id: int = OWNER_ID,
         connect_exc: Exception | None = None,
+        me_exc: Exception | None = None,
         send_exc: Exception | None = None,
     ) -> None:
         self._results = list(results)
         self._authorized = authorized
         self._me_id = me_id
         self._connect_exc = connect_exc
+        self._me_exc = me_exc
         self._send_exc = send_exc
         self.connected = False
         self.connect_calls = 0
@@ -62,10 +64,11 @@ class FakeTelethonClient:
     def is_connected(self) -> bool:
         return self.connected
 
-    async def is_user_authorized(self) -> bool:
-        return self._authorized
-
     async def get_me(self) -> Any:
+        if self._me_exc is not None:
+            raise self._me_exc
+        if not self._authorized:
+            return None  # like Telethon on a 401
         return SimpleNamespace(id=self._me_id, bot=False, premium=True)
 
     def add_event_handler(self, callback: Any, event: Any) -> None:
@@ -315,6 +318,9 @@ async def test_notice_failure_is_swallowed() -> None:
     [
         FakeTelethonClient(_final("x"), authorized=False),  # missing/expired session
         FakeTelethonClient(_final("x"), me_id=999),  # account not in the allowlist
+        FakeTelethonClient(_final("x"), me_exc=errors.SessionRevokedError(None)),  # 401 family
+        FakeTelethonClient(_final("x"), me_exc=errors.UserDeactivatedBanError(None)),
+        FakeTelethonClient(_final("x"), me_exc=errors.AuthKeyDuplicatedError(None)),
     ],
 )
 async def test_start_failure_leaves_relay_not_ready_without_raising(
@@ -352,6 +358,41 @@ async def test_network_failure_at_start_is_retried_until_connected() -> None:
     assert relay.owner_id == OWNER_ID
     assert relay.ready_since is not None
     await relay.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc",
+    [
+        errors.FloodWaitError(None, 0),
+        errors.ServerError(None, "INTERNAL"),
+        errors.TimedOutError(None, "TIMEOUT"),
+    ],
+)
+async def test_transient_rpc_error_at_start_is_retried(exc: Exception) -> None:
+    clients = [FakeTelethonClient(_final("x"), me_exc=exc), FakeTelethonClient(_final("x"))]
+    relay = MtprotoVoiceRelay(
+        lambda: clients.pop(0),
+        bot_user_id=BOT_ID,
+        allowed_user_ids=[OWNER_ID],
+        connect_retry_delay_seconds=0.01,
+    )
+    await relay.start(AsyncMock())
+    await relay.wait_started()
+    assert clients == []
+    assert relay.is_ready
+
+
+@pytest.mark.asyncio
+async def test_flood_wait_at_start_waits_at_least_the_requested_seconds() -> None:
+    client = FakeTelethonClient(_final("x"), me_exc=errors.FloodWaitError(None, 7))
+    relay = MtprotoVoiceRelay(
+        lambda: client,
+        bot_user_id=BOT_ID,
+        allowed_user_ids=[OWNER_ID],
+        connect_retry_delay_seconds=0.01,
+    )
+    assert await relay._connect_once() == 7.0
 
 
 @pytest.mark.asyncio

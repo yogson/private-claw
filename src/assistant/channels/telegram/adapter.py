@@ -891,7 +891,11 @@ class TelegramAdapter:
             and chat_id is not None
             and int(chat_id) == relay.owner_id  # private chat with the bot
             and ready_since is not None
-            and event.created_at >= ready_since  # earlier ones are the getUpdates backlog
+            # Earlier ones are the getUpdates backlog. Bot API dates have whole-second
+            # precision, so compare at that precision (inclusive): a voice sent in the
+            # ready second after readiness is relayed. Accepted trade-off: one sent in
+            # that same second just before readiness is dropped silently (<1 s window).
+            and event.created_at >= ready_since.replace(microsecond=0)
         )
         logger.info(
             "telegram.adapter.voice_dropped" if relayed else "telegram.adapter.voice_not_relayed",

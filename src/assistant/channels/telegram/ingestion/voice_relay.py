@@ -33,7 +33,7 @@ from typing import Any
 
 import structlog
 from telethon import events
-from telethon.errors import RPCError
+from telethon.errors import AuthKeyError, FloodWaitError, RPCError, UnauthorizedError
 from telethon.tl.types import UpdateTranscribedAudio
 
 from assistant.channels.telegram.ingestion.interfaces import (
@@ -74,7 +74,8 @@ _FAILURE_MESSAGES: dict[TranscriptionFailure, str] = {
     TranscriptionFailure.EMPTY: "The transcript is empty.",
     TranscriptionFailure.SEND_FAILED: "Could not send the transcript to this chat.",
     TranscriptionFailure.NOT_RELAYED: (
-        "Only your own voice messages in the private chat with the bot can be transcribed."
+        "This voice message wasn't transcribed: only voice messages you send in this private "
+        "chat while voice transcription is active are transcribed. Please resend it."
     ),
     TranscriptionFailure.ERROR: "Telegram returned an error.",
 }
@@ -194,38 +195,53 @@ class MtprotoVoiceRelay(VoiceRelayInterface):
         logger.info("telegram.voice_relay.stopped")
 
     async def _connect(self) -> None:
-        """Connect in the background; retry network failures with a fixed delay."""
-        while await self._connect_once():
-            await asyncio.sleep(self._connect_retry_delay)
+        """Connect in the background; retry transient failures after the returned delay."""
+        while (delay := await self._connect_once()) is not None:
+            await asyncio.sleep(delay)
 
-    async def _connect_once(self) -> bool:
-        """One connect attempt. True when it failed on the network and should be retried."""
+    async def _connect_once(self) -> float | None:
+        """One connect attempt. The delay in seconds before a retry, or None to stop."""
         try:
             self._client = self._client_factory()
             await asyncio.wait_for(self._client.connect(), timeout=self._connect_timeout)
-            if not await self._client.is_user_authorized():
+            # Not is_user_authorized(): it turns every RPC error into "not authorized".
+            # get_me() returns None on a 401 and raises on anything else.
+            me = await self._client.get_me()
+            if me is None:
                 await self._fail_start(
                     TranscriptionFailure.SESSION_INVALID,
                     hint="session string is missing, expired or revoked; run make telegram-login",
                 )
-                return False
-            me = await self._client.get_me()
+                return None
         except (OSError, TimeoutError) as exc:
             await self._fail_start(
                 TranscriptionFailure.UNAVAILABLE,
                 error=f"{type(exc).__name__}: {exc}",
                 retry_in_seconds=self._connect_retry_delay,
             )
-            return True
+            return self._connect_retry_delay
         except Exception as exc:
-            # A malformed session string or an RPC auth error: not fixed by retrying.
+            if isinstance(exc, ValueError | UnauthorizedError | AuthKeyError):
+                # A malformed or revoked session, a duplicated auth key: retrying won't fix it.
+                await self._fail_start(
+                    TranscriptionFailure.SESSION_INVALID, error=f"{type(exc).__name__}: {exc}"
+                )
+                return None
+            if isinstance(exc, RPCError):
+                # FloodWait, server or timeout error: transient, retry (after the flood wait).
+                delay = self._connect_retry_delay
+                if isinstance(exc, FloodWaitError):
+                    delay = max(delay, float(exc.seconds))
+                await self._fail_start(
+                    TranscriptionFailure.UNAVAILABLE,
+                    error=f"{type(exc).__name__}: {exc}",
+                    retry_in_seconds=delay,
+                )
+                return delay
             await self._fail_start(
-                TranscriptionFailure.SESSION_INVALID
-                if isinstance(exc, ValueError | RPCError)
-                else TranscriptionFailure.UNAVAILABLE,
-                error=f"{type(exc).__name__}: {exc}",
+                TranscriptionFailure.UNAVAILABLE, error=f"{type(exc).__name__}: {exc}"
             )
-            return False
+            return None
 
         owner_id = int(me.id)
         if getattr(me, "bot", False) or owner_id not in self._allowed_user_ids:
@@ -234,7 +250,7 @@ class MtprotoVoiceRelay(VoiceRelayInterface):
                 account_id=owner_id,
                 hint="the session must belong to a user in the Telegram allowlist",
             )
-            return False
+            return None
 
         self._worker = TelethonTranscriptionWorker(
             self._client, poll_interval_seconds=self._poll_interval
@@ -254,7 +270,7 @@ class MtprotoVoiceRelay(VoiceRelayInterface):
             bot_user_id=self._bot_user_id,
             premium=getattr(me, "premium", None),
         )
-        return False
+        return None
 
     async def _fail_start(self, reason: TranscriptionFailure, **log_fields: Any) -> None:
         """Remember why the relay is not ready and drop the half-started client."""

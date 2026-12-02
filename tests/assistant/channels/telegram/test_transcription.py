@@ -365,7 +365,8 @@ class TestAdapterVoiceRelay:
 
     @pytest.mark.asyncio
     async def test_voice_sent_at_ready_moment_is_relayed_silently(self) -> None:
-        relay = _Relay(ready=True, ready_since=_VOICE_DATE)
+        # Relay ready 0.7 s into the voice's second; the Bot API date has no microseconds.
+        relay = _Relay(ready=True, ready_since=_VOICE_DATE + timedelta(microseconds=700_000))
         adapter = TelegramAdapter(_config(), voice_relay=relay)
         with patch.object(adapter, "send_notice", new_callable=AsyncMock) as notice:
             assert await adapter.process_update_async(_make_voice_update()) is None
