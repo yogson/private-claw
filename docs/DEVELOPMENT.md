@@ -334,7 +334,7 @@ grep telegram.voice_relay data/instances/<name>/logs/assistant-*.log
   still starts, and every voice message gets an error reply until the cause is fixed.
   `reason=session_invalid`: the session is missing, revoked, duplicated or not in the
   allowlist (not retried). `reason=unavailable`: a network or Telegram error (retried
-  every 30 s unless the log says otherwise).
+  every 30 s, except after an unexpected error).
 - `telegram.voice_relay.disabled` with `reason=missing_session_string`: `api_id` is set
   but this instance has no session string, so voice messages behave as before.
   `reason=bot_token_without_bot_id`: the bot token has no parsable bot id, so the relay
