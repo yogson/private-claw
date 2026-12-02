@@ -52,7 +52,15 @@ def build_voice_relay(config: TelegramChannelConfig) -> MtprotoVoiceRelay | None
         from telethon import TelegramClient
         from telethon.sessions import StringSession
 
-        return TelegramClient(StringSession(session_string), api_id, api_hash)
+        return TelegramClient(
+            StringSession(session_string),
+            api_id,
+            api_hash,
+            connection_retries=None,  # reconnect without limit after a drop
+            auto_reconnect=True,
+            # Never sleep inside a request on FLOOD_WAIT: it surfaces as QUOTA_EXCEEDED.
+            flood_sleep_threshold=0,
+        )
 
     return MtprotoVoiceRelay(
         _client_factory,

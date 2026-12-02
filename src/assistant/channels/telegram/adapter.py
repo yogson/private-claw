@@ -71,6 +71,10 @@ logger = structlog.get_logger(__name__)
 _DELEGATION_QUESTION_TTL_SECONDS = 3600
 
 
+def _is_voice(event: NormalizedEvent | None) -> TypeGuard[NormalizedEvent]:
+    return event is not None and event.event_type == EventType.USER_VOICE_MESSAGE
+
+
 @dataclass(slots=True)
 class _DelegationQuestionToken:
     session_id: str
@@ -168,7 +172,7 @@ class TelegramAdapter:
         Returns None for unsupported update types.
         Unauthorized users are rejected; UnauthorizedUserError is logged and
         re-raised so the caller can handle the response appropriately.
-        Voice updates are dropped (None) when the voice relay is enabled.
+        Voice updates are dropped (None) when the voice relay is enabled (no notice here).
         Active session overrides (set via session-resume flow) are applied to
         the returned event's session_id.
         """
@@ -179,7 +183,8 @@ class TelegramAdapter:
                 else update
             )
             event = self._ingress.normalize(update_payload)
-            if self._is_relayed_voice(event):
+            if self._voice_relay is not None and _is_voice(event):
+                # Sync path cannot send a notice: no voice reaches the agent with a relay.
                 return None
             return self._apply_session_context(event)
         except UnauthorizedUserError:
@@ -192,9 +197,10 @@ class TelegramAdapter:
         """
         Normalize a Telegram update for the polling path.
 
-        With the voice relay enabled, a voice update (from an allowed user) is
-        dropped: the relay delivers its transcript as a separate text update.
-        If the relay is not ready, an error notice is sent to the chat instead.
+        With the voice relay enabled, a voice update never reaches the agent. One
+        the relay handles (the session owner's, in the private chat, sent after the
+        relay became ready) is dropped silently: the relay delivers its transcript
+        as a separate text update. Any other voice update gets an error notice.
         Active session overrides are applied.
         """
         try:
@@ -204,8 +210,9 @@ class TelegramAdapter:
                 else update
             )
             event = self._ingress.normalize(update_payload)
-            if self._is_relayed_voice(event):
-                await self._notify_voice_relay_unavailable(event)
+            if self._voice_relay is not None and _is_voice(event):
+                if not self._is_relayed_voice(event):
+                    await self._notify_voice_not_transcribed(event)
                 return None
             return self._apply_session_context(event)
         except UnauthorizedUserError:
@@ -871,36 +878,38 @@ class TelegramAdapter:
         )
         await self._egress.send(response, chat_id)
 
-    def _is_relayed_voice(self, event: NormalizedEvent | None) -> TypeGuard[NormalizedEvent]:
-        """True for a voice event that the MTProto voice relay handles instead of the agent."""
-        if (
-            self._voice_relay is None
-            or event is None
-            or event.event_type != EventType.USER_VOICE_MESSAGE
-        ):
+    def _is_relayed_voice(self, event: NormalizedEvent) -> bool:
+        """True for a voice event the MTProto voice relay handles and resends as text."""
+        relay = self._voice_relay
+        if relay is None or not relay.is_ready:
             return False
+        ready_since = relay.ready_since
+        chat_id = event.metadata.get("chat_id")
+        relayed = (
+            relay.owner_id is not None
+            and event.user_id == str(relay.owner_id)
+            and chat_id is not None
+            and int(chat_id) == relay.owner_id  # private chat with the bot
+            and ready_since is not None
+            and event.created_at >= ready_since  # earlier ones are the getUpdates backlog
+        )
         logger.info(
-            "telegram.adapter.voice_dropped",
+            "telegram.adapter.voice_dropped" if relayed else "telegram.adapter.voice_not_relayed",
             event_id=event.event_id,
             update_id=event.metadata.get("update_id"),
-            relay_ready=self._voice_relay.is_ready,
             trace_id=event.trace_id,
         )
-        return True
+        return relayed
 
-    async def _notify_voice_relay_unavailable(self, event: NormalizedEvent) -> None:
-        """Error notice for a dropped voice message the relay cannot see (not connected)."""
-        if self._voice_relay is None or self._voice_relay.is_ready:
-            return
+    async def _notify_voice_not_transcribed(self, event: NormalizedEvent) -> None:
+        """Error notice for a voice message the relay does not handle or cannot handle now."""
+        relay = self._voice_relay
         chat_id = event.metadata.get("chat_id")
-        if chat_id is None:
+        if relay is None or chat_id is None:
             return
+        reason = relay.not_ready_reason or TranscriptionFailure.NOT_RELAYED
         try:
-            await self.send_notice(
-                int(chat_id),
-                voice_failure_message(TranscriptionFailure.UNAVAILABLE),
-                event.trace_id,
-            )
+            await self.send_notice(int(chat_id), voice_failure_message(reason), event.trace_id)
         except Exception:
             logger.exception("telegram.adapter.voice_notice_failed", trace_id=event.trace_id)
 

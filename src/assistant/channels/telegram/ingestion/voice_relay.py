@@ -18,17 +18,22 @@ On any failure the relay sends a short error notice through the bot (callback
 passed to start()) and nothing reaches the agent. The relay connects in the
 background: a failed connection is logged and never blocks or crashes startup;
 while it is not ready, the bot-side adapter answers voice messages with an
-error notice instead.
+error notice instead. A network failure of the initial connect is retried with a
+fixed delay, and Telethon itself reconnects without limit after a drop. A
+missing, revoked or disallowed session is not retried: it stays failed until the
+session string is replaced and the app restarted.
 """
 
 import asyncio
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from datetime import UTC, datetime
 from typing import Any
 
 import structlog
 from telethon import events
+from telethon.errors import RPCError
 from telethon.tl.types import UpdateTranscribedAudio
 
 from assistant.channels.telegram.ingestion.interfaces import (
@@ -54,6 +59,7 @@ VoiceNoticeSender = Callable[[int, str, str], Awaitable[None]]
 TRANSCRIPT_CHUNK_CHARS = 4000
 _SEEN_MSG_IDS_LIMIT = 256
 _DEFAULT_CONNECT_TIMEOUT_SECONDS = 30.0
+_DEFAULT_CONNECT_RETRY_DELAY_SECONDS = 30.0
 
 _FAILURE_MESSAGES: dict[TranscriptionFailure, str] = {
     TranscriptionFailure.PREMIUM_REQUIRED: (
@@ -67,6 +73,9 @@ _FAILURE_MESSAGES: dict[TranscriptionFailure, str] = {
     TranscriptionFailure.TIMEOUT: "Telegram did not finish the transcription in time.",
     TranscriptionFailure.EMPTY: "The transcript is empty.",
     TranscriptionFailure.SEND_FAILED: "Could not send the transcript to this chat.",
+    TranscriptionFailure.NOT_RELAYED: (
+        "Only your own voice messages in the private chat with the bot can be transcribed."
+    ),
     TranscriptionFailure.ERROR: "Telegram returned an error.",
 }
 
@@ -110,6 +119,7 @@ class MtprotoVoiceRelay(VoiceRelayInterface):
         timeout_seconds: float = DEFAULT_TRANSCRIPTION_TIMEOUT_SECONDS,
         poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
         connect_timeout_seconds: float = _DEFAULT_CONNECT_TIMEOUT_SECONDS,
+        connect_retry_delay_seconds: float = _DEFAULT_CONNECT_RETRY_DELAY_SECONDS,
     ) -> None:
         self._client_factory = client_factory
         self._bot_user_id = bot_user_id
@@ -117,12 +127,15 @@ class MtprotoVoiceRelay(VoiceRelayInterface):
         self._timeout_seconds = timeout_seconds
         self._poll_interval = poll_interval_seconds
         self._connect_timeout = connect_timeout_seconds
+        self._connect_retry_delay = connect_retry_delay_seconds
         self._client: Any = None
         self._worker: TelethonTranscriptionWorker | None = None
         self._service: VoiceTranscriptionService | None = None
         self._notice_sender: VoiceNoticeSender | None = None
         self._owner_id: int | None = None
         self._authorized = False
+        self._ready_since: datetime | None = None
+        self._failure: TranscriptionFailure | None = None
         self._connect_task: asyncio.Task[None] | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         self._seen_msg_ids: OrderedDict[int, None] = OrderedDict()
@@ -135,6 +148,20 @@ class MtprotoVoiceRelay(VoiceRelayInterface):
             and self._client is not None
             and bool(self._client.is_connected())
         )
+
+    @property
+    def owner_id(self) -> int | None:
+        return self._owner_id
+
+    @property
+    def ready_since(self) -> datetime | None:
+        return self._ready_since
+
+    @property
+    def not_ready_reason(self) -> TranscriptionFailure | None:
+        if self.is_ready:
+            return None
+        return self._failure or TranscriptionFailure.UNAVAILABLE
 
     async def start(self, notice_sender: VoiceNoticeSender) -> None:
         """Connect the user client in the background; returns at once."""
@@ -167,34 +194,47 @@ class MtprotoVoiceRelay(VoiceRelayInterface):
         logger.info("telegram.voice_relay.stopped")
 
     async def _connect(self) -> None:
+        """Connect in the background; retry network failures with a fixed delay."""
+        while await self._connect_once():
+            await asyncio.sleep(self._connect_retry_delay)
+
+    async def _connect_once(self) -> bool:
+        """One connect attempt. True when it failed on the network and should be retried."""
         try:
             self._client = self._client_factory()
             await asyncio.wait_for(self._client.connect(), timeout=self._connect_timeout)
             if not await self._client.is_user_authorized():
-                logger.error(
-                    "telegram.voice_relay.start_failed",
-                    reason=TranscriptionFailure.SESSION_INVALID.value,
+                await self._fail_start(
+                    TranscriptionFailure.SESSION_INVALID,
                     hint="session string is missing, expired or revoked; run make telegram-login",
                 )
-                return
+                return False
             me = await self._client.get_me()
+        except (OSError, TimeoutError) as exc:
+            await self._fail_start(
+                TranscriptionFailure.UNAVAILABLE,
+                error=f"{type(exc).__name__}: {exc}",
+                retry_in_seconds=self._connect_retry_delay,
+            )
+            return True
         except Exception as exc:
-            logger.error(
-                "telegram.voice_relay.start_failed",
-                reason=TranscriptionFailure.UNAVAILABLE.value,
+            # A malformed session string or an RPC auth error: not fixed by retrying.
+            await self._fail_start(
+                TranscriptionFailure.SESSION_INVALID
+                if isinstance(exc, ValueError | RPCError)
+                else TranscriptionFailure.UNAVAILABLE,
                 error=f"{type(exc).__name__}: {exc}",
             )
-            return
+            return False
 
         owner_id = int(me.id)
         if getattr(me, "bot", False) or owner_id not in self._allowed_user_ids:
-            logger.error(
-                "telegram.voice_relay.start_failed",
-                reason="account_not_allowed",
+            await self._fail_start(
+                TranscriptionFailure.SESSION_INVALID,
                 account_id=owner_id,
                 hint="the session must belong to a user in the Telegram allowlist",
             )
-            return
+            return False
 
         self._worker = TelethonTranscriptionWorker(
             self._client, poll_interval_seconds=self._poll_interval
@@ -205,6 +245,8 @@ class MtprotoVoiceRelay(VoiceRelayInterface):
         self._client.add_event_handler(self._on_new_message, events.NewMessage(outgoing=True))
         self._client.add_event_handler(self._on_raw_update, events.Raw(UpdateTranscribedAudio))
         self._owner_id = owner_id
+        self._failure = None
+        self._ready_since = datetime.now(UTC)
         self._authorized = True
         logger.info(
             "telegram.voice_relay.started",
@@ -212,6 +254,16 @@ class MtprotoVoiceRelay(VoiceRelayInterface):
             bot_user_id=self._bot_user_id,
             premium=getattr(me, "premium", None),
         )
+        return False
+
+    async def _fail_start(self, reason: TranscriptionFailure, **log_fields: Any) -> None:
+        """Remember why the relay is not ready and drop the half-started client."""
+        self._failure = reason
+        logger.error("telegram.voice_relay.start_failed", reason=reason.value, **log_fields)
+        client, self._client = self._client, None
+        if client is not None:
+            with suppress(Exception):
+                await client.disconnect()
 
     async def _on_raw_update(self, update: Any) -> None:
         if self._worker is not None and isinstance(update, UpdateTranscribedAudio):
@@ -268,6 +320,7 @@ class MtprotoVoiceRelay(VoiceRelayInterface):
             if reason is not None or transcript is None:
                 if reason == TranscriptionFailure.SESSION_INVALID:
                     self._authorized = False
+                    self._failure = reason
                 await self._report(reason or TranscriptionFailure.EMPTY, msg_id, trace_id)
                 return
             try:

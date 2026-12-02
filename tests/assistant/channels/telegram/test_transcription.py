@@ -4,6 +4,7 @@ bot-side handling of voice updates (TelegramIngress / TelegramAdapter).
 """
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -38,13 +39,14 @@ def _make_voice_update(
     file_id: str = "voice_abc",
     duration: int = 5,
     message_id: int = 10,
+    chat_id: int | None = None,
 ) -> dict[str, Any]:
     return {
         "update_id": 500,
         "message": {
             "message_id": message_id,
             "from": {"id": user_id},
-            "chat": {"id": user_id},
+            "chat": {"id": user_id if chat_id is None else chat_id},
             "date": 1700000000,
             "voice": {"file_id": file_id, "duration": duration},
         },
@@ -118,17 +120,45 @@ async def _wait_for_waiter(worker: TelethonTranscriptionWorker) -> None:
     raise AssertionError("worker never registered a waiter")
 
 
+# Date of the voice updates built by _make_voice_update.
+_VOICE_DATE = datetime.fromtimestamp(1700000000, tz=UTC)
+
+
 class _Relay(VoiceRelayInterface):
-    def __init__(self, ready: bool) -> None:
+    def __init__(
+        self,
+        ready: bool,
+        *,
+        owner_id: int | None = 123456,
+        ready_since: datetime | None = _VOICE_DATE - timedelta(seconds=60),
+        reason: TranscriptionFailure | None = TranscriptionFailure.UNAVAILABLE,
+    ) -> None:
         self.ready = ready
+        self._owner_id = owner_id
+        self._ready_since = ready_since
+        self._reason = reason
 
     @property
     def is_ready(self) -> bool:
         return self.ready
 
+    @property
+    def owner_id(self) -> int | None:
+        return self._owner_id
+
+    @property
+    def ready_since(self) -> datetime | None:
+        return self._ready_since
+
+    @property
+    def not_ready_reason(self) -> TranscriptionFailure | None:
+        return None if self.ready else self._reason
+
 
 def _config() -> TelegramChannelConfig:
-    return TelegramChannelConfig(enabled=True, bot_token="12345:test-token", allowlist=[123456])
+    return TelegramChannelConfig(
+        enabled=True, bot_token="12345:test-token", allowlist=[123456, 222222]
+    )
 
 
 # --- VoiceTranscriptionService tests ---
@@ -294,6 +324,52 @@ class TestAdapterVoiceRelay:
         chat_id, text, _trace_id = notice.await_args.args
         assert chat_id == 123456
         assert "not transcribed" in text
+        assert "not connected" in text
+
+    @pytest.mark.asyncio
+    async def test_not_ready_notice_uses_the_relay_failure_reason(self) -> None:
+        relay = _Relay(ready=False, reason=TranscriptionFailure.SESSION_INVALID)
+        adapter = TelegramAdapter(_config(), voice_relay=relay)
+        with patch.object(adapter, "send_notice", new_callable=AsyncMock) as notice:
+            assert await adapter.process_update_async(_make_voice_update()) is None
+        assert "make telegram-login" in notice.await_args.args[1]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("update", "relay"),
+        [
+            # another allowlisted user, not the session owner
+            (_make_voice_update(user_id=222222), _Relay(ready=True)),
+            # the owner's voice in a group chat
+            (_make_voice_update(chat_id=-100500), _Relay(ready=True)),
+            # sent before the relay became ready (getUpdates backlog)
+            (
+                _make_voice_update(),
+                _Relay(ready=True, ready_since=_VOICE_DATE + timedelta(seconds=1)),
+            ),
+            # owner not known yet
+            (_make_voice_update(), _Relay(ready=True, owner_id=None)),
+        ],
+    )
+    async def test_voice_not_handled_by_relay_gets_error_notice(
+        self, update: dict[str, Any], relay: _Relay
+    ) -> None:
+        adapter = TelegramAdapter(_config(), voice_relay=relay)
+        with patch.object(adapter, "send_notice", new_callable=AsyncMock) as notice:
+            event = await adapter.process_update_async(update)
+        assert event is None  # never reaches the agent
+        notice.assert_awaited_once()
+        chat_id, text, _trace_id = notice.await_args.args
+        assert chat_id == update["message"]["chat"]["id"]
+        assert "not transcribed" in text
+
+    @pytest.mark.asyncio
+    async def test_voice_sent_at_ready_moment_is_relayed_silently(self) -> None:
+        relay = _Relay(ready=True, ready_since=_VOICE_DATE)
+        adapter = TelegramAdapter(_config(), voice_relay=relay)
+        with patch.object(adapter, "send_notice", new_callable=AsyncMock) as notice:
+            assert await adapter.process_update_async(_make_voice_update()) is None
+        notice.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_resent_transcript_text_passes_as_ordinary_text(self) -> None:

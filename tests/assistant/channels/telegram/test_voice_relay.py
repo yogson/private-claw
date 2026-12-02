@@ -6,7 +6,7 @@ the voice transcription config switch.
 import asyncio
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from telethon import errors
@@ -48,11 +48,13 @@ class FakeTelethonClient:
         self._connect_exc = connect_exc
         self._send_exc = send_exc
         self.connected = False
+        self.connect_calls = 0
         self.handlers: list[tuple[Any, Any]] = []
         self.requests: list[Any] = []
         self.sent: list[tuple[Any, str, dict[str, Any]]] = []
 
     async def connect(self) -> None:
+        self.connect_calls += 1
         if self._connect_exc is not None:
             raise self._connect_exc
         self.connected = True
@@ -117,6 +119,7 @@ class Harness:
             allowed_user_ids=[OWNER_ID],
             timeout_seconds=timeout,
             poll_interval_seconds=0.01,
+            connect_retry_delay_seconds=0.01,
         )
 
     async def notice_sender(self, chat_id: int, text: str, trace_id: str) -> None:
@@ -311,7 +314,6 @@ async def test_notice_failure_is_swallowed() -> None:
     "client",
     [
         FakeTelethonClient(_final("x"), authorized=False),  # missing/expired session
-        FakeTelethonClient(_final("x"), connect_exc=ConnectionError("no network")),
         FakeTelethonClient(_final("x"), me_id=999),  # account not in the allowlist
     ],
 )
@@ -321,8 +323,43 @@ async def test_start_failure_leaves_relay_not_ready_without_raising(
     h = Harness(client)
     await h.start()
     assert not h.relay.is_ready
+    assert h.relay.not_ready_reason == TranscriptionFailure.SESSION_INVALID
     assert client.handlers == []
+    assert client.connect_calls == 1  # an auth failure is not retried
+    assert not client.connected  # the client is disconnected after the failure
     await h.relay.stop()
+
+
+@pytest.mark.asyncio
+async def test_network_failure_at_start_is_retried_until_connected() -> None:
+    clients = [
+        FakeTelethonClient(_final("x"), connect_exc=ConnectionError("no network")),
+        FakeTelethonClient(_final("x"), connect_exc=TimeoutError()),
+        FakeTelethonClient(_final("x")),
+    ]
+    relay = MtprotoVoiceRelay(
+        lambda: clients.pop(0),
+        bot_user_id=BOT_ID,
+        allowed_user_ids=[OWNER_ID],
+        connect_retry_delay_seconds=0.01,
+    )
+    await relay.start(AsyncMock())
+    assert relay.not_ready_reason == TranscriptionFailure.UNAVAILABLE
+    await relay.wait_started()
+    assert clients == []
+    assert relay.is_ready
+    assert relay.not_ready_reason is None
+    assert relay.owner_id == OWNER_ID
+    assert relay.ready_since is not None
+    await relay.stop()
+
+
+@pytest.mark.asyncio
+async def test_mid_run_revocation_is_reported_as_invalid_session() -> None:
+    h = Harness(FakeTelethonClient(errors.AuthKeyUnregisteredError(None)))
+    await h.start()
+    await h.send_voice(_voice_event())
+    assert h.relay.not_ready_reason == TranscriptionFailure.SESSION_INVALID
 
 
 @pytest.mark.asyncio
@@ -399,6 +436,17 @@ def test_build_voice_relay_when_fully_configured() -> None:
     assert relay._allowed_user_ids == frozenset({OWNER_ID})
     assert relay._timeout_seconds == 12
     assert not relay.is_ready  # nothing connects until start()
+
+
+def test_factory_client_reconnects_without_limit_and_never_sleeps_on_flood_wait() -> None:
+    relay = build_voice_relay(_tg_config())
+    assert relay is not None
+    with patch("telethon.TelegramClient") as client_cls, patch("telethon.sessions.StringSession"):
+        relay._client_factory()
+    kwargs = client_cls.call_args.kwargs
+    assert kwargs["connection_retries"] is None
+    assert kwargs["auto_reconnect"] is True
+    assert kwargs["flood_sleep_threshold"] == 0
 
 
 def test_session_string_is_redacted_in_effective_config() -> None:

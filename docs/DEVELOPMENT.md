@@ -288,8 +288,22 @@ Setup:
    cause is fixed.
 
 If the session expires or is revoked, the bot replies to voice messages with an error
-asking you to run `make telegram-login` again. Instances that share `.env` share the
-session; each one only handles voice messages sent to its own bot.
+asking you to run `make telegram-login` again. The same reply is sent while the session
+is rejected at startup (missing, revoked, or an account not in the allowlist); that state
+is not retried, so replace the session string and restart. A network failure at startup is
+retried every 30 seconds, and the client reconnects without limit after a connection
+drop, so voice messages sent while the network is down get an error reply and later ones
+work again without a restart.
+
+The relay only handles your own voice messages in the private chat with the bot, sent
+after the relay became ready. Any other voice message (another allowlisted user, a group
+chat, one sent before the relay was ready) gets an error reply and does not reach the
+agent.
+
+A session string must be used by a single running instance: connecting the same session
+from two processes at once makes Telegram invalidate it (`AUTH_KEY_DUPLICATED`). Parallel
+instances share `.env`, so enable the relay on one instance only, or create a separate
+session per instance with `make telegram-login`.
 
 ## Software Architecture Principles
 

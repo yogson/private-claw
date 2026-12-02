@@ -7,6 +7,7 @@ the voice relay that the bot-side adapter consults.
 """
 
 from abc import ABC, abstractmethod
+from datetime import datetime
 from enum import StrEnum
 
 
@@ -20,6 +21,7 @@ class TranscriptionFailure(StrEnum):
     SESSION_INVALID = "session_invalid"
     UNAVAILABLE = "unavailable"
     SEND_FAILED = "send_failed"
+    NOT_RELAYED = "not_relayed"
     ERROR = "error"
 
 
@@ -56,3 +58,18 @@ class VoiceRelayInterface(ABC):
     @abstractmethod
     def is_ready(self) -> bool:
         """True when the user client is connected, authorized and listening."""
+
+    @property
+    @abstractmethod
+    def owner_id(self) -> int | None:
+        """User id of the session account (the only sender the relay handles), once known."""
+
+    @property
+    @abstractmethod
+    def ready_since(self) -> datetime | None:
+        """When the relay first became ready; it never sees voice sent before that."""
+
+    @property
+    @abstractmethod
+    def not_ready_reason(self) -> TranscriptionFailure | None:
+        """Why the relay is not ready (None while it is ready)."""
