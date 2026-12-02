@@ -2,7 +2,7 @@
 Component ID: CMP_CHANNEL_TELEGRAM_ADAPTER
 
 TelegramAdapter: composed entry point for Telegram ingress and egress.
-Wires together AllowlistGuard, TelegramIngress (with optional transcription),
+Wires together AllowlistGuard, TelegramIngress, the optional MTProto voice relay,
 TelegramEgress, ChannelThrottleGuard, ChannelAuditLogger, and
 SessionResumeService for the session-resume selection flow.
 """
@@ -10,7 +10,7 @@ SessionResumeService for the session-resume selection flow.
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, TypeGuard
 
 import structlog
 from aiogram.types import Update
@@ -35,12 +35,17 @@ from assistant.channels.telegram.confirmation_render import (
     render_confirmation_prompt,
 )
 from assistant.channels.telegram.egress import TelegramEgress
-from assistant.channels.telegram.ingestion.transcription import VoiceTranscriptionService
+from assistant.channels.telegram.ingestion.interfaces import (
+    TranscriptionFailure,
+    VoiceRelayInterface,
+)
+from assistant.channels.telegram.ingestion.voice_relay import voice_failure_message
 from assistant.channels.telegram.ingress import TelegramIngress
 from assistant.channels.telegram.model_select import ModelSelectService
 from assistant.channels.telegram.models import (
     ActionButton,
     ChannelResponse,
+    EventType,
     MessageType,
     NormalizedEvent,
 )
@@ -78,12 +83,14 @@ class TelegramAdapter:
     Composed Telegram channel adapter.
 
     Exposes process_update() for sync ingress normalization and
-    process_update_async() for voice-transcription-enriched normalization.
+    process_update_async() for the polling path.
     Enforces allowlist and per-user throttle on every inbound update.
     Emits structured audit telemetry for ingress and egress events.
 
-    Pass a VoiceTranscriptionService at construction to enable synchronous
-    MTProto transcript enrichment for voice messages.
+    Pass a VoiceRelayInterface (MTProto voice relay) to enable voice
+    transcription via the user account: voice updates are then dropped here and
+    never reach the agent; the relay resends the transcript as a text message.
+    While the relay is not ready, a voice message gets an error notice instead.
 
     Pass a SessionStoreInterface to enable the guided session-resume flow:
     users can list recent sessions and switch the active session via signed
@@ -95,7 +102,7 @@ class TelegramAdapter:
     def __init__(
         self,
         config: TelegramChannelConfig,
-        transcription_service: VoiceTranscriptionService | None = None,
+        voice_relay: VoiceRelayInterface | None = None,
         session_store: SessionStoreInterface | None = None,
         active_session_context: ActiveSessionContextInterface | None = None,
         model_context: SessionModelContextInterface | None = None,
@@ -107,6 +114,7 @@ class TelegramAdapter:
         session_factory: SessionContextFactory | None = None,
     ) -> None:
         self._config = config
+        self._voice_relay = voice_relay
         self._session_store = session_store
         self._session_factory = session_factory
         self._active_session_context = active_session_context or ActiveSessionContextService()
@@ -135,7 +143,6 @@ class TelegramAdapter:
         throttle_guard = ChannelThrottleGuard(max_per_window=config.throttle_max_per_minute)
         self._ingress = TelegramIngress(
             guard,
-            transcription_service=transcription_service,
             throttle_guard=throttle_guard,
             audit_logger=audit_logger,
         )
@@ -161,7 +168,7 @@ class TelegramAdapter:
         Returns None for unsupported update types.
         Unauthorized users are rejected; UnauthorizedUserError is logged and
         re-raised so the caller can handle the response appropriately.
-        Voice events will not have MTProto transcript; use process_update_async().
+        Voice updates are dropped (None) when the voice relay is enabled.
         Active session overrides (set via session-resume flow) are applied to
         the returned event's session_id.
         """
@@ -172,6 +179,8 @@ class TelegramAdapter:
                 else update
             )
             event = self._ingress.normalize(update_payload)
+            if self._is_relayed_voice(event):
+                return None
             return self._apply_session_context(event)
         except UnauthorizedUserError:
             raise
@@ -181,11 +190,12 @@ class TelegramAdapter:
 
     async def process_update_async(self, update: dict[str, Any] | Update) -> NormalizedEvent | None:
         """
-        Normalize a Telegram update with MTProto transcription enrichment for voice.
+        Normalize a Telegram update for the polling path.
 
-        For voice messages, calls the configured VoiceTranscriptionService before
-        returning the event. Falls back to sync normalization when transcription
-        is not configured or fails. Active session overrides are applied.
+        With the voice relay enabled, a voice update (from an allowed user) is
+        dropped: the relay delivers its transcript as a separate text update.
+        If the relay is not ready, an error notice is sent to the chat instead.
+        Active session overrides are applied.
         """
         try:
             update_payload = (
@@ -193,7 +203,10 @@ class TelegramAdapter:
                 if isinstance(update, Update)
                 else update
             )
-            event = await self._ingress.normalize_async(update_payload)
+            event = self._ingress.normalize(update_payload)
+            if self._is_relayed_voice(event):
+                await self._notify_voice_relay_unavailable(event)
+                return None
             return self._apply_session_context(event)
         except UnauthorizedUserError:
             raise
@@ -844,6 +857,52 @@ class TelegramAdapter:
         if active and active != event.session_id:
             return event.model_copy(update={"session_id": active})
         return event
+
+    async def send_notice(self, chat_id: int, text: str, trace_id: str) -> None:
+        """Send a short plain-text channel notice (e.g. a voice transcription error)."""
+        response = ChannelResponse(
+            response_id=str(uuid.uuid4()),
+            channel="telegram",
+            session_id=f"tg:{chat_id}",
+            trace_id=trace_id,
+            message_type=MessageType.TEXT,
+            text=text,
+            plain_text=True,
+        )
+        await self._egress.send(response, chat_id)
+
+    def _is_relayed_voice(self, event: NormalizedEvent | None) -> TypeGuard[NormalizedEvent]:
+        """True for a voice event that the MTProto voice relay handles instead of the agent."""
+        if (
+            self._voice_relay is None
+            or event is None
+            or event.event_type != EventType.USER_VOICE_MESSAGE
+        ):
+            return False
+        logger.info(
+            "telegram.adapter.voice_dropped",
+            event_id=event.event_id,
+            update_id=event.metadata.get("update_id"),
+            relay_ready=self._voice_relay.is_ready,
+            trace_id=event.trace_id,
+        )
+        return True
+
+    async def _notify_voice_relay_unavailable(self, event: NormalizedEvent) -> None:
+        """Error notice for a dropped voice message the relay cannot see (not connected)."""
+        if self._voice_relay is None or self._voice_relay.is_ready:
+            return
+        chat_id = event.metadata.get("chat_id")
+        if chat_id is None:
+            return
+        try:
+            await self.send_notice(
+                int(chat_id),
+                voice_failure_message(TranscriptionFailure.UNAVAILABLE),
+                event.trace_id,
+            )
+        except Exception:
+            logger.exception("telegram.adapter.voice_notice_failed", trace_id=event.trace_id)
 
     async def close(self) -> None:
         """Closes underlying network resources."""

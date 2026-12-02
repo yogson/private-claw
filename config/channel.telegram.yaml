@@ -10,3 +10,11 @@ startup_drop_pending_updates: false
 throttle_max_per_minute: 20
 max_attachment_size_bytes: 20971520   # 20MB (Telegram bot limit)
 rich_messages: tables_only            # off | tables_only | all (native rich messages for replies)
+# Voice transcription via Telegram Premium on your own account (MTProto user client).
+# Enabled only when api_id, api_hash and the session string are all set; see docs/DEVELOPMENT.md.
+# mtproto_api_id: 1234567            # or ASSISTANT_CHANNEL_TELEGRAM_MTPROTO_API_ID
+# mtproto_api_hash: ""               # or ASSISTANT_CHANNEL_TELEGRAM_MTPROTO_API_HASH
+# mtproto_session_string: secret from make telegram-login. Set it via
+# ASSISTANT_CHANNEL_TELEGRAM_MTPROTO_SESSION_STRING in .env (or in a gitignored local config
+# dir such as config.local/), never in this committed file.
+transcription_timeout_seconds: 30

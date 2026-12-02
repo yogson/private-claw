@@ -13,6 +13,9 @@ make up / status / down     # Instances from instances.yaml (see "Parallel insta
 # Incremental quality checks (run these often!)
 make format                 # Auto-format code (instant)
 make lint                   # Linting and type checking
+
+# One-off setup
+make telegram-login         # Session string for voice transcription (see below)
 ```
 
 **💡 Pro tip**: Run `make format lint` after editing a few files to catch issues early!
@@ -244,6 +247,49 @@ hand with a token a launcher instance also uses), Telegram returns 409 Conflict,
 lose updates, and the app logs `telegram.polling.conflict` at error level while it keeps
 backing off. Stop one of the processes. `make up` refuses duplicate tokens.
 
+
+## Telegram voice transcription (Telegram Premium)
+
+Voice messages to the bot can be transcribed with Telegram's built-in transcription
+(Telegram Premium) on your own account. A Telethon user client logged in as you picks
+up the voice messages you send to the bot, transcribes them and sends the transcript
+into the same chat from your account. The agent gets only that text, never the voice
+message. If transcription fails, the bot replies with a short error and the agent
+gets nothing. The design is described under "Voice Handling Strategy" in
+`docs/assistant_v1/domains/telegram.md`.
+
+The feature is on only when all three settings are set. Otherwise voice messages
+behave as before.
+
+| Setting (`channel.telegram.yaml`) | Env override | Where it comes from |
+|---|---|---|
+| `mtproto_api_id` | `ASSISTANT_CHANNEL_TELEGRAM_MTPROTO_API_ID` | [my.telegram.org](https://my.telegram.org) → API development tools |
+| `mtproto_api_hash` | `ASSISTANT_CHANNEL_TELEGRAM_MTPROTO_API_HASH` | the same page |
+| `mtproto_session_string` | `ASSISTANT_CHANNEL_TELEGRAM_MTPROTO_SESSION_STRING` | `make telegram-login` |
+
+`transcription_timeout_seconds` (default 30) limits each transcription, including the
+wait for a result that Telegram reports as pending.
+
+Setup:
+
+1. Create an API app at [my.telegram.org](https://my.telegram.org) and put `api_id` and
+   `api_hash` in `.env` (or in `channel.telegram.yaml` in your local config dir).
+2. Run `make telegram-login`. Enter your phone number, the login code Telegram sends
+   you, and your 2FA password if you have one. The account must be in the Telegram
+   `allowlist`. The command prints the session string as a
+   `ASSISTANT_CHANNEL_TELEGRAM_MTPROTO_SESSION_STRING=...` line.
+3. Add that line to `.env` (or set `mtproto_session_string` in the gitignored local
+   config dir, e.g. `config.local/channel.telegram.yaml`). The session string gives full access to your account:
+   keep it out of committed files and logs (the effective config redacts it). Revoke it
+   in Telegram (Settings → Devices) if it leaks.
+4. Restart the app. `telegram.voice_relay.started` in the logs confirms the user client
+   is connected. On failure the log shows `telegram.voice_relay.start_failed` with a
+   reason. The app still starts, and every voice message gets an error reply until the
+   cause is fixed.
+
+If the session expires or is revoked, the bot replies to voice messages with an error
+asking you to run `make telegram-login` again. Instances that share `.env` share the
+session; each one only handles voice messages sent to its own bot.
 
 ## Software Architecture Principles
 

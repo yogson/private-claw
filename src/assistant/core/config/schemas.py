@@ -102,7 +102,10 @@ class TelegramChannelConfig(BaseModel):
     startup_drop_pending_updates: bool = Field(default=False)
     mtproto_api_id: int | None = None
     mtproto_api_hash: str | None = None
-    transcription_timeout_seconds: int = Field(default=10, ge=1)
+    # Telethon StringSession of the owner's user account (secret; from make telegram-login).
+    # With api_id and api_hash it enables voice transcription via Telegram Premium.
+    mtproto_session_string: str | None = None
+    transcription_timeout_seconds: int = Field(default=30, ge=1)
     throttle_max_per_minute: int = Field(default=20, ge=1)
     max_attachment_size_bytes: int = Field(default=20 * 1024 * 1024, ge=1)
     session_resume_hmac_secret: str = Field(default="")
@@ -118,6 +121,15 @@ class TelegramChannelConfig(BaseModel):
         if value is False:
             return TelegramRichMessagesMode.OFF
         return value
+
+    @property
+    def voice_transcription_enabled(self) -> bool:
+        """MTProto voice transcription runs only with api_id, api_hash and a user session."""
+        return (
+            self.mtproto_api_id is not None
+            and bool((self.mtproto_api_hash or "").strip())
+            and bool((self.mtproto_session_string or "").strip())
+        )
 
     @model_validator(mode="after")
     def validate_when_enabled(self) -> "TelegramChannelConfig":

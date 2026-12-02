@@ -10,7 +10,6 @@ from typing import Any
 import structlog
 
 from assistant.channels.telegram.allowlist import AllowlistGuard, UnauthorizedUserError
-from assistant.channels.telegram.ingestion.transcription import VoiceTranscriptionService
 from assistant.channels.telegram.ingress_builders import (
     _VOICE_MISSING_TRANSCRIPT as _BUILDER_VOICE_MISSING_TRANSCRIPT,
 )
@@ -25,7 +24,7 @@ from assistant.channels.telegram.ingress_builders import (
     has_document_or_photo,
     parse_date,
 )
-from assistant.channels.telegram.models import EventType, NormalizedEvent
+from assistant.channels.telegram.models import NormalizedEvent
 from assistant.channels.telegram.reliability.audit import ChannelAuditLogger
 from assistant.channels.telegram.reliability.throttle import ChannelThrottleGuard, ThrottledError
 from assistant.observability.correlation import get_trace_id as _get_trace_id
@@ -47,20 +46,19 @@ class TelegramIngress:
     Enforces allowlist before normalization. Unknown or unsupported update
     types are silently dropped and logged.
 
-    Pass a VoiceTranscriptionService to enable MTProto transcription enrichment
-    via normalize_async(). Pass ChannelThrottleGuard and ChannelAuditLogger to
-    activate per-user rate limiting and structured audit telemetry.
+    Pass ChannelThrottleGuard and ChannelAuditLogger to activate per-user rate
+    limiting and structured audit telemetry. Voice messages are normalized with
+    the inline Telegram transcript only; MTProto transcription runs on the user
+    account (see ingestion.voice_relay), not here.
     """
 
     def __init__(
         self,
         guard: AllowlistGuard,
-        transcription_service: VoiceTranscriptionService | None = None,
         throttle_guard: ChannelThrottleGuard | None = None,
         audit_logger: ChannelAuditLogger | None = None,
     ) -> None:
         self._guard = guard
-        self._transcription_service = transcription_service
         self._throttle_guard = throttle_guard
         self._audit_logger = audit_logger
 
@@ -70,8 +68,6 @@ class TelegramIngress:
 
         Returns None if the update type is unsupported or the user is not allowed.
         The caller must handle UnauthorizedUserError if it propagates.
-        Voice events use inline Telegram transcript only; use normalize_async()
-        to enrich voice events via the MTProto transcription service.
         """
         if "message" in update:
             return self._normalize_message(update["message"], update.get("update_id"))
@@ -79,43 +75,6 @@ class TelegramIngress:
             return self._normalize_callback_query(update["callback_query"], update.get("update_id"))
         logger.debug("telegram.ingress.unsupported_update", keys=list(update.keys()))
         return None
-
-    async def normalize_async(self, update: dict[str, Any]) -> NormalizedEvent | None:
-        """
-        Normalize a Telegram update with async MTProto transcription enrichment.
-
-        For voice messages without an inline transcript, calls the configured
-        VoiceTranscriptionService to enrich voice.transcript_text before
-        returning the event. On failure, the event proceeds with transcript_text=None
-        and failure reason stored in metadata.audit_transcription_failure.
-        Falls back to sync normalize() for non-voice updates or when no service
-        is configured.
-        """
-        event = self.normalize(update)
-        if (
-            event is None
-            or event.event_type != EventType.USER_VOICE_MESSAGE
-            or event.voice is None
-            or event.voice.transcript_text is not None
-            or self._transcription_service is None
-        ):
-            return event
-
-        transcript, failure_reason = await self._transcription_service.transcribe(
-            file_id=event.voice.file_id,
-            duration_seconds=event.voice.duration_seconds,
-            trace_id=event.trace_id,
-        )
-
-        if transcript:
-            enriched_voice = event.voice.model_copy(update={"transcript_text": transcript})
-            return event.model_copy(update={"voice": enriched_voice, "text": transcript})
-
-        if failure_reason:
-            updated_metadata = {**event.metadata, "audit_transcription_failure": failure_reason}
-            return event.model_copy(update={"metadata": updated_metadata})
-
-        return event
 
     def normalize_media_group(self, messages: list[dict[str, Any]]) -> NormalizedEvent | None:
         """
