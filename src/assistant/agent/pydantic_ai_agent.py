@@ -35,7 +35,11 @@ from assistant.agent.message_converters import (
     _message_to_user_prompt_content,
 )
 from assistant.agent.session_record_builder import _new_messages_to_session_records
-from assistant.agent.system_prompt_builder import _compose_system_prompt, current_date_instruction
+from assistant.agent.system_prompt_builder import (
+    _compose_system_prompt,
+    current_datetime_instruction,
+    resolve_timezone,
+)
 from assistant.agent.tools import TurnDeps, get_agent_mcp_toolsets, get_agent_tools
 from assistant.agent.tools.registry import ActiveCapabilities, active_capabilities_for
 from assistant.core.capabilities.snapshot import CapabilitySnapshot
@@ -278,7 +282,7 @@ class PydanticAITurnAdapter:
 
     The system prompt and tool set are built once from ``snapshot`` (one capability
     revision); the adapter cache builds a new adapter when the revision changes. The
-    current date is injected per run from ``clock``.
+    current date and time are injected per run from ``clock`` in the configured app timezone.
     """
 
     def __init__(
@@ -298,15 +302,16 @@ class PydanticAITurnAdapter:
             )
         active = active_capabilities_for(config, snapshot)
         self._clock = clock
+        self._timezone, self._timezone_name = resolve_timezone(config.app.timezone)
         self._model_config = config.model
         self._revision = snapshot.revision
         self._system_prompt = _compose_system_prompt(active)
         self._agent = _create_agent(
-            model_id, self._system_prompt, config, active, instructions=self._date_instruction
+            model_id, self._system_prompt, config, active, instructions=self._datetime_instruction
         )
 
-    def _date_instruction(self) -> str:
-        return current_date_instruction(self._clock())
+    def _datetime_instruction(self) -> str:
+        return current_datetime_instruction(self._clock(), self._timezone, self._timezone_name)
 
     @property
     def system_prompt(self) -> str:

@@ -1,4 +1,4 @@
-"""PydanticAITurnAdapter: prompt from one capability snapshot, current date per turn."""
+"""PydanticAITurnAdapter: prompt from one capability snapshot, current date and time per turn."""
 
 from datetime import UTC, datetime, timedelta
 
@@ -51,7 +51,7 @@ def test_system_prompt_comes_from_snapshot_and_has_no_date() -> None:
     snapshot = snapshot_of({"a": CapabilityDefinition(capability_id="a", prompt="PROMPT-A")})
     adapter = PydanticAITurnAdapter(_MODEL, 256, config=_config(), snapshot=snapshot)
     assert "PROMPT-A" in adapter.system_prompt
-    assert "Today's date" not in adapter.system_prompt
+    assert "Current date and time" not in adapter.system_prompt
     assert adapter.capability_revision == 1
 
 
@@ -60,16 +60,22 @@ def test_adapter_requires_snapshot() -> None:
         PydanticAITurnAdapter(_MODEL, 256, config=_config())
 
 
-async def test_date_is_computed_per_turn_on_a_cached_adapter() -> None:
-    """Bug 1: the date used to be baked into the cached prompt and went stale after midnight."""
-    now = [datetime(2026, 3, 1, 23, 59, tzinfo=UTC)]
+def _config_with_timezone(timezone: str) -> RuntimeConfig:
+    config = _config()
+    config.app.timezone = timezone
+    return config
+
+
+async def test_datetime_is_computed_per_turn_on_a_cached_adapter() -> None:
+    """The date/time is baked into neither the cached prompt nor the stored history."""
+    now = [datetime(2026, 3, 1, 20, 59, tzinfo=UTC)]
     seen: list[str | None] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         seen.append(info.instructions)
         return ModelResponse(parts=[TextPart(content="ok")])
 
-    config = _config()
+    config = _config_with_timezone("Europe/Moscow")
     snapshot = snapshot_of({"a": CapabilityDefinition(capability_id="a", prompt="PROMPT-A")})
     cache = TurnAdapterCache(_MODEL, 256, base_config=config, snapshot=snapshot)
     adapter = cache.get_or_build(config, snapshot)
@@ -81,7 +87,7 @@ async def test_date_is_computed_per_turn_on_a_cached_adapter() -> None:
         await adapter.run_turn(
             messages=[{"role": "user", "content": "hi"}], deps=deps, trace_id="t"
         )
-        now[0] += timedelta(days=1)
+        now[0] += timedelta(minutes=66)
         assert cache.get_or_build(config, snapshot) is adapter  # same cached adapter
         await adapter.run_turn(
             messages=[
@@ -93,5 +99,19 @@ async def test_date_is_computed_per_turn_on_a_cached_adapter() -> None:
             trace_id="t",
         )
 
-    assert seen == ["Today's date is March 01, 2026.", "Today's date is March 02, 2026."]
+    assert seen == [
+        "Current date and time: 2026-03-01 23:59 (Sunday), timezone Europe/Moscow (UTC+03:00)",
+        "Current date and time: 2026-03-02 01:05 (Monday), timezone Europe/Moscow (UTC+03:00)",
+    ]
     assert adapter.system_prompt == prompt_before  # static prompt stays byte-stable
+
+
+def test_invalid_timezone_falls_back_to_utc() -> None:
+    snapshot = snapshot_of({"a": CapabilityDefinition(capability_id="a", prompt="PROMPT-A")})
+    adapter = PydanticAITurnAdapter(
+        _MODEL, 256, config=_config_with_timezone("Not/AZone"), snapshot=snapshot
+    )
+    adapter._clock = lambda: datetime(2026, 12, 3, 14, 5, tzinfo=UTC)
+    assert adapter._datetime_instruction() == (
+        "Current date and time: 2026-12-03 14:05 (Thursday), timezone UTC (UTC+00:00)"
+    )
