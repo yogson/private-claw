@@ -110,8 +110,8 @@ async def test_datetime_is_computed_per_turn_on_a_cached_adapter() -> None:
         new_messages += new
 
     tz = "Europe/Moscow (UTC+03:00)"
-    note_1 = f"[Current local time: 2026-03-01 23:59 {tz}]"
-    note_2 = f"[Current local time: 2026-03-02 01:05 {tz}]"
+    note_1 = f"<system-reminder>\nCurrent local time: 2026-03-01 23:59 {tz}.\n</system-reminder>"
+    note_2 = f"<system-reminder>\nCurrent local time: 2026-03-02 01:05 {tz}.\n</system-reminder>"
     hint = "The current local time is given with the user's latest message."
     assert [instructions for instructions, _ in seen] == [
         f"Current date: 2026-03-01 (Sunday), timezone {tz}. {hint}",
@@ -121,7 +121,7 @@ async def test_datetime_is_computed_per_turn_on_a_cached_adapter() -> None:
     assert adapter.system_prompt == prompt_before  # static prompt stays byte-stable
 
     # The run's messages carry the note; the session records built from them must not.
-    assert note_1 in repr(new_messages)
+    assert note_1.replace("\n", "\\n") in repr(new_messages)  # repr escapes newlines
     records = _new_messages_to_session_records(
         new_messages,
         session_id="s",

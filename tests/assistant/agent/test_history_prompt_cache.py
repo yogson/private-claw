@@ -323,7 +323,7 @@ def _time_note_blocks(body: dict[str, Any]) -> list[int]:
     return [
         i
         for i, block in enumerate(_blocks(body))
-        if block.get("text", "").startswith("[Current local time:")
+        if block.get("text", "").startswith("<system-reminder>\nCurrent local time:")
     ]
 
 
@@ -357,7 +357,11 @@ async def test_next_turn_breakpoint_lands_on_the_entry_the_previous_turn_wrote(
     assert blocks[len(entry_n) - 1]["text"] == "do a long task"
     assert blocks[-2]["text"] == "follow-up"
     assert _time_note_blocks(turn_next) == [len(blocks) - 1]
-    assert blocks[-1]["text"] == "[Current local time: 2026-12-03 11:09 UTC (UTC+00:00)]"
+    assert blocks[-1]["text"] == (
+        "<system-reminder>\n"
+        "Current local time: 2026-12-03 11:09 UTC (UTC+00:00).\n"
+        "</system-reminder>"
+    )
     # The automatic breakpoint (last block) alone would look back too few blocks to
     # reach that entry, so without the explicit one the whole history is rewritten.
     assert len(blocks) - len(entry_n) > LOOKBACK_BLOCKS

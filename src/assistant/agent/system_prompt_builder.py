@@ -60,6 +60,10 @@ def current_date_instruction(now: datetime, zone: tzinfo, zone_name: str) -> str
 
 
 def current_time_note(now: datetime, zone: tzinfo, zone_name: str) -> str:
-    """Current local time, sent with the turn's user prompt and never persisted."""
+    """Current local time as a system-reminder block for the turn's user prompt; never persisted."""
     local, utc_offset = _local_time(now, zone)
-    return f"[Current local time: {local:%Y-%m-%d %H:%M} {zone_name} ({utc_offset})]"
+    return (
+        "<system-reminder>\n"
+        f"Current local time: {local:%Y-%m-%d %H:%M} {zone_name} ({utc_offset}).\n"
+        "</system-reminder>"
+    )

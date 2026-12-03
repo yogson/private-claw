@@ -259,10 +259,13 @@ Adapter cache and prompt:
   (from `app.timezone`, UTC fallback) are **not** part of it: they are a dynamic pydantic-ai
   instruction evaluated on every run, sent as a separate `system` block after the cached
   system prompt. That block changes at most once a day.
-- The current local time (`[Current local time: 2026-12-03 14:05 Europe/Moscow (UTC+03:00)]`)
-  is not in `system`, which precedes the history cache breakpoints, so a per-minute value
-  there would invalidate the cached history on almost every turn. It is computed once per
-  run and appended as the last part of the turn's user prompt, after a cache breakpoint on
+- The current local time is a `<system-reminder>` block
+  (`Current local time: 2026-12-03 14:05 Europe/Moscow (UTC+03:00).`) so it reads as an
+  automatic system notice, not as text the user wrote; the static system prompt
+  (`src/prompts/memory_agent_system.md`) tells the model to use such blocks only when
+  relevant and not to mention them. It is not in `system`, which precedes the history cache
+  breakpoints, so a per-minute value there would invalidate the cached history on almost
+  every turn. It is computed once per run and appended as the last part of the turn's user prompt, after a cache breakpoint on
   the prompt itself, so every request of the run's tool loop has the same prefix. It is not
   persisted: the session keeps the user message as received and the session records ignore
   the run's user prompt part, so later turns replay the prompt without it.
