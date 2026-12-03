@@ -221,18 +221,18 @@ def _with_history_cache_point(
 ) -> list[ModelMessage]:
     """Return *history* with an explicit cache breakpoint after its last user prompt.
 
-    The automatic breakpoint (``anthropic_cache``) of a turn's first request sits on
-    that turn's user prompt, so it writes a cache entry for "prefix + user prompt".
-    The next turn replays the same prefix and the same user prompt, followed by the
-    turn's replayed body (tool calls/results; thinking dropped, texts merged), which
-    differs from what the model saw during the turn. Anthropic looks back only ~20
-    blocks from a breakpoint for an earlier entry, so after a turn with ~7-9+ tool
-    rounds the next turn's automatic breakpoint finds nothing and the whole history is
-    written again at the cache-write price. A breakpoint on the last replayed user
-    prompt lands exactly on the entry the previous turn wrote: the next turn reads
-    the history up to there and writes only the last turn's body.
+    Breakpoint layout of a request: the static system prompt, this last replayed user
+    prompt, the current prompt (placed before the per-minute time note) and the
+    automatic breakpoint (``anthropic_cache``) on the last block.
 
-    It takes the 4th breakpoint slot (system prompt, tool definitions, automatic).
+    The replayed turn body after that prompt (tool calls/results; thinking dropped,
+    texts merged) differs from what the model saw during the turn. Anthropic looks back
+    only ~20 blocks from a breakpoint for an earlier entry, so after a turn with ~7-9+
+    tool rounds the automatic breakpoint alone finds nothing and the whole history is
+    written again at the cache-write price. A breakpoint on the last replayed user
+    prompt lets the request read the history up to there and write only the last
+    turn's body.
+
     The marked message is copied; *history* itself is not modified.
     """
     for index in range(len(history) - 1, -1, -1):

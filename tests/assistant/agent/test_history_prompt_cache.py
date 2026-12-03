@@ -4,6 +4,7 @@ The turn adapter runs on a real ``AnthropicModel`` whose HTTP client is a mock
 transport, so the assertions are on the exact JSON body sent to the Messages API.
 """
 
+import itertools
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -386,7 +387,18 @@ async def test_history_breakpoint_stays_on_every_request_of_the_tool_loop(
             _message_response([{"type": "text", "text": "done"}], "end_turn"),
         ],
     )
-    await _run(_adapter(config), model, [*HISTORY, {"role": "user", "content": "third question"}])
+    # A clock that advances on every call: recomputing the time per model request would
+    # give the two requests different notes.
+    minutes = itertools.count(5)
+
+    def ticking_clock() -> datetime:
+        return datetime(2026, 12, 3, 11, next(minutes), tzinfo=UTC)
+
+    await _run(
+        _adapter(config, ticking_clock),
+        model,
+        [*HISTORY, {"role": "user", "content": "third question"}],
+    )
 
     assert len(bodies) == 2
     for body in bodies:
@@ -397,8 +409,9 @@ async def test_history_breakpoint_stays_on_every_request_of_the_tool_loop(
         assert _time_note_blocks(body) == [prompt_mark + 1]
         assert "cache_control" in body
         assert _breakpoint_count(body) <= MAX_CACHE_BREAKPOINTS
-    # The time note is computed once per run: both requests carry the same one.
-    assert _blocks(bodies[0])[prompt_mark + 1] == _blocks(bodies[1])[prompt_mark + 1]
+    # The time note is computed once per run: all requests of the tool loop carry the same one.
+    notes = {json.dumps(_blocks(body)[_time_note_blocks(body)[0]]) for body in bodies}
+    assert len(notes) == 1
 
 
 @pytest.mark.asyncio
