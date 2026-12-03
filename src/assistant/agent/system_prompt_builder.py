@@ -5,8 +5,11 @@ System prompt composition for the pydantic_ai agent.
 
 The static system prompt (base memory agent prompt + active capability prompts) is built
 from one capability snapshot and cached with the adapter; it must stay byte-stable so the
-Anthropic instruction cache keeps hitting. Per-turn facts such as the current date and
-time are delivered separately as a dynamic instruction (see :func:`current_datetime_instruction`).
+Anthropic instruction cache keeps hitting. The current date and timezone are delivered
+separately as a dynamic instruction (:func:`current_date_instruction`, changes at most once a
+day). The current time changes every minute, so it is not sent in ``system`` (that would
+invalidate the cached history behind it) but with the turn's user prompt
+(:func:`current_time_note`).
 """
 
 from datetime import UTC, datetime, tzinfo
@@ -41,12 +44,22 @@ def resolve_timezone(name: str) -> tuple[tzinfo, str]:
         return UTC, "UTC"
 
 
-def current_datetime_instruction(now: datetime, zone: tzinfo, zone_name: str) -> str:
-    """Per-turn instruction with the current date and time (kept out of the cached prompt)."""
+def _local_time(now: datetime, zone: tzinfo) -> tuple[datetime, str]:
     local = now.astimezone(zone)
     offset = local.strftime("%z")
-    utc_offset = f"UTC{offset[:3]}:{offset[3:]}"
+    return local, f"UTC{offset[:3]}:{offset[3:]}"
+
+
+def current_date_instruction(now: datetime, zone: tzinfo, zone_name: str) -> str:
+    """Per-turn instruction with the current date and timezone (kept out of the cached prompt)."""
+    local, utc_offset = _local_time(now, zone)
     return (
-        f"Current date and time: {local.strftime('%Y-%m-%d %H:%M')} ({local.strftime('%A')}), "
-        f"timezone {zone_name} ({utc_offset})"
+        f"Current date: {local:%Y-%m-%d} ({local:%A}), timezone {zone_name} ({utc_offset}). "
+        "The current local time is given with the user's latest message."
     )
+
+
+def current_time_note(now: datetime, zone: tzinfo, zone_name: str) -> str:
+    """Current local time, sent with the turn's user prompt and never persisted."""
+    local, utc_offset = _local_time(now, zone)
+    return f"[Current local time: {local:%Y-%m-%d %H:%M} {zone_name} ({utc_offset})]"

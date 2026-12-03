@@ -37,7 +37,8 @@ from assistant.agent.message_converters import (
 from assistant.agent.session_record_builder import _new_messages_to_session_records
 from assistant.agent.system_prompt_builder import (
     _compose_system_prompt,
-    current_datetime_instruction,
+    current_date_instruction,
+    current_time_note,
     resolve_timezone,
 )
 from assistant.agent.tools import TurnDeps, get_agent_mcp_toolsets, get_agent_tools
@@ -194,24 +195,22 @@ def _is_anthropic_model(model: str) -> bool:
 def _cache_settings(model: str, model_config: ModelConfig) -> dict[str, Any]:
     """Anthropic prompt-cache model settings for one turn on *model*.
 
-    The system prompt and tool definitions always get explicit breakpoints. When
-    ``prompt_cache_history`` is on, ``anthropic_cache`` adds Anthropic's automatic
-    (top-level) cache breakpoint: the server puts it on the last cacheable block and
-    it moves forward as the conversation grows, so every later request of the turn
-    (tool loop) and the next turn read the replayed history from cache instead of
-    paying full input price for it. It takes 1 of Anthropic's 4 breakpoint slots;
-    pydantic-ai trims excess explicit message breakpoints to stay within the limit.
-    ``run_turn`` adds the 4th, on the last replayed user prompt, for cross-turn hits
-    (see ``_with_history_cache_point``).
+    The system prompt always gets an explicit breakpoint; it also covers the tool
+    definitions, which precede it in Anthropic's cache prefix (tools -> system ->
+    messages), so they need no breakpoint of their own. When ``prompt_cache_history``
+    is on, ``anthropic_cache`` adds Anthropic's automatic (top-level) cache breakpoint:
+    the server puts it on the last cacheable block and it moves forward as the
+    conversation grows, so every later request of the turn (tool loop) and the next
+    turn read the replayed history from cache instead of paying full input price for
+    it. ``run_turn`` uses the other 2 of Anthropic's 4 breakpoint slots: one on the
+    last replayed user prompt (see ``_with_history_cache_point``) and one on the
+    current prompt before its time note (see ``run_turn``).
 
     Returns no settings for non-Anthropic models.
     """
     if not _is_anthropic_model(model):
         return {}
-    settings: dict[str, Any] = {
-        "anthropic_cache_instructions": True,
-        "anthropic_cache_tool_definitions": True,
-    }
+    settings: dict[str, Any] = {"anthropic_cache_instructions": True}
     if model_config.prompt_cache_history:
         settings["anthropic_cache"] = model_config.prompt_cache_history_ttl
     return settings
@@ -282,7 +281,8 @@ class PydanticAITurnAdapter:
 
     The system prompt and tool set are built once from ``snapshot`` (one capability
     revision); the adapter cache builds a new adapter when the revision changes. The
-    current date and time are injected per run from ``clock`` in the configured app timezone.
+    current date and timezone are a dynamic instruction; the current time is appended to the
+    turn's user prompt (see ``run_turn``). Both come from ``clock`` in the configured app timezone.
     """
 
     def __init__(
@@ -307,11 +307,11 @@ class PydanticAITurnAdapter:
         self._revision = snapshot.revision
         self._system_prompt = _compose_system_prompt(active)
         self._agent = _create_agent(
-            model_id, self._system_prompt, config, active, instructions=self._datetime_instruction
+            model_id, self._system_prompt, config, active, instructions=self._date_instruction
         )
 
-    def _datetime_instruction(self) -> str:
-        return current_datetime_instruction(self._clock(), self._timezone, self._timezone_name)
+    def _date_instruction(self) -> str:
+        return current_date_instruction(self._clock(), self._timezone, self._timezone_name)
 
     @property
     def system_prompt(self) -> str:
@@ -345,7 +345,12 @@ class PydanticAITurnAdapter:
         effective_model = model_id if model_id else self._model_id
         if effective_model and not effective_model.startswith("anthropic:"):
             effective_model = f"anthropic:{effective_model}"
-        user_prompt = _message_to_user_prompt_content(messages[-1])
+        current_prompt = _message_to_user_prompt_content(messages[-1])
+        user_prompt: list[UserContent] = (
+            ([current_prompt] if current_prompt else [])
+            if isinstance(current_prompt, str)
+            else list(current_prompt)
+        )
         history_msgs = messages[:-1] if len(messages) > 1 else []
         history = _llm_messages_to_history(history_msgs)
         # pydantic_ai only injects SystemPromptPart when message_history is empty.
@@ -360,6 +365,13 @@ class PydanticAITurnAdapter:
         cache_settings = _cache_settings(run_model, self._model_config)
         if "anthropic_cache" in cache_settings:
             history = _with_history_cache_point(history, cache_settings["anthropic_cache"])
+            # Cache the prompt without the time note: the next turn replays it without the
+            # note, and its history breakpoint reads exactly this entry.
+            user_prompt.append(CachePoint(ttl=cache_settings["anthropic_cache"]))
+        # Computed once per run, so every request of the tool loop has the same prefix. It sits
+        # after every history breakpoint and is not persisted: session records keep the user
+        # message as received and ignore the run's UserPromptPart.
+        user_prompt.append(current_time_note(self._clock(), self._timezone, self._timezone_name))
         model_settings: dict[str, Any] = {
             "max_tokens": self._max_tokens,
             **cache_settings,

@@ -255,9 +255,19 @@ Adapter cache and prompt:
   new revision builds new adapters (new prompt and tools) and evicts all adapters of older
   revisions; the cache is also LRU-bounded (16 entries).
 - The system prompt is composed from the snapshot only and is byte-stable for a revision,
-  so the Anthropic instruction cache keeps hitting. The current date is **not** part of it:
-  it is a dynamic pydantic-ai instruction evaluated on every run, sent as a separate block
-  after the cached system prompt.
+  so the Anthropic instruction cache keeps hitting. The current date, weekday and timezone
+  (from `app.timezone`, UTC fallback) are **not** part of it: they are a dynamic pydantic-ai
+  instruction evaluated on every run, sent as a separate `system` block after the cached
+  system prompt. That block changes at most once a day.
+- The current local time (`[Current local time: 2026-12-03 14:05 Europe/Moscow (UTC+03:00)]`)
+  is not in `system`, which precedes the history cache breakpoints, so a per-minute value
+  there would invalidate the cached history on almost every turn. It is computed once per
+  run and appended as the last part of the turn's user prompt, after a cache breakpoint on
+  the prompt itself, so every request of the run's tool loop has the same prefix. It is not
+  persisted: the session keeps the user message as received and the session records ignore
+  the run's user prompt part, so later turns replay the prompt without it.
+- Anthropic breakpoints (4 max): the system prompt (covers the tool definitions before it),
+  the last replayed user prompt, the current user prompt and the automatic one.
 
 Derived state follows revisions:
 - The Telegram `/capabilities` picker reads the catalog on every render.
