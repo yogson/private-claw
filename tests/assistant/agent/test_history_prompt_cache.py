@@ -4,7 +4,10 @@ The turn adapter runs on a real ``AnthropicModel`` whose HTTP client is a mock
 transport, so the assertions are on the exact JSON body sent to the Messages API.
 """
 
+import itertools
 import json
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -56,12 +59,19 @@ def _with_model_config(config: RuntimeConfig, **updates: Any) -> RuntimeConfig:
     return config.model_copy(update={"model": config.model.model_copy(update=updates)})
 
 
-def _adapter(config: RuntimeConfig) -> PydanticAITurnAdapter:
+def _clock(hour: int, minute: int) -> Callable[[], datetime]:
+    return lambda: datetime(2026, 12, 3, hour, minute, tzinfo=UTC)
+
+
+def _adapter(
+    config: RuntimeConfig, clock: Callable[[], datetime] = _clock(11, 5)
+) -> PydanticAITurnAdapter:
     return PydanticAITurnAdapter(
         model_id=f"anthropic:{MODEL}",
         max_tokens=256,
         config=config,
         snapshot=CapabilityCatalog(CONFIG_DIR).current(),
+        clock=clock,
     )
 
 
@@ -157,8 +167,8 @@ async def test_history_breakpoint_on_every_request_of_a_tool_loop_turn(
         # Automatic caching: the server puts this breakpoint on the last cacheable
         # block and moves it forward, so the replayed history is read from cache.
         assert body["cache_control"] == {"type": "ephemeral", "ttl": "5m"}
-        # System prompt and tool definitions keep their own breakpoints.
-        assert "cache_control" in body["tools"][-1]
+        # The system prompt keeps its own breakpoint, which also covers the tools before it.
+        assert "cache_control" not in body["tools"][-1]
         assert any("cache_control" in block for block in body["system"])
         assert _breakpoint_count(body) <= MAX_CACHE_BREAKPOINTS
     # The second request (after the tool result) replays the whole history.
@@ -198,8 +208,7 @@ async def test_history_breakpoint_disabled_by_config(config: RuntimeConfig) -> N
     for message in body["messages"]:
         if isinstance(message["content"], list):
             assert all("cache_control" not in block for block in message["content"])
-    # Static prefix caching is unaffected.
-    assert "cache_control" in body["tools"][-1]
+    # Static prefix caching (tools + system) is unaffected.
     assert any("cache_control" in block for block in body["system"])
 
 
@@ -208,7 +217,6 @@ def test_history_cache_enabled_by_default(config: RuntimeConfig) -> None:
     assert config.model.prompt_cache_history_ttl == "5m"
     assert _cache_settings(f"anthropic:{MODEL}", config.model) == {
         "anthropic_cache_instructions": True,
-        "anthropic_cache_tool_definitions": True,
         "anthropic_cache": "5m",
     }
     assert _cache_settings(MODEL, config.model)["anthropic_cache"] == "5m"
@@ -298,34 +306,58 @@ def _message_breakpoints(body: dict[str, Any]) -> list[int]:
     return [i for i, block in enumerate(_blocks(body)) if "cache_control" in block]
 
 
-async def _first_request(config: RuntimeConfig, messages: list[dict[str, Any]]) -> dict[str, Any]:
+async def _first_request(
+    config: RuntimeConfig,
+    messages: list[dict[str, Any]],
+    clock: Callable[[], datetime] = _clock(11, 5),
+) -> dict[str, Any]:
     bodies: list[dict[str, Any]] = []
     model = _recording_model(
         bodies, [_message_response([{"type": "text", "text": "ok"}], "end_turn")]
     )
-    await _run(_adapter(config), model, messages)
+    await _run(_adapter(config, clock), model, messages)
     return bodies[0]
+
+
+def _time_note_blocks(body: dict[str, Any]) -> list[int]:
+    return [
+        i
+        for i, block in enumerate(_blocks(body))
+        if block.get("text", "").startswith("[Current local time:")
+    ]
 
 
 @pytest.mark.asyncio
 async def test_next_turn_breakpoint_lands_on_the_entry_the_previous_turn_wrote(
     config: RuntimeConfig,
 ) -> None:
-    # Turn N: its first request's automatic breakpoint caches "history + prompt N".
+    # Turn N: its first request caches "history + prompt N" (breakpoint before the time note).
     prompt_n = {"role": "user", "content": "do a long task"}
-    turn_n = await _first_request(config, [*HISTORY, prompt_n])
-    entry_n = _blocks(turn_n)
+    turn_n = await _first_request(config, [*HISTORY, prompt_n], _clock(11, 5))
+    *_, prompt_n_index = _message_breakpoints(turn_n)
+    entry_n = _blocks(turn_n)[: prompt_n_index + 1]
+    assert entry_n[-1]["text"] == "do a long task"
+    assert _time_note_blocks(turn_n) == [prompt_n_index + 1] == [len(_blocks(turn_n)) - 1]
 
-    # Turn N ran 12 tool rounds. Turn N+1 replays it (simplified) and asks again.
+    # Turn N ran 12 tool rounds. Turn N+1, minutes later, replays it (simplified) and asks again.
     replayed = [*HISTORY, prompt_n, *_tool_rounds(12)]
-    turn_next = await _first_request(config, [*replayed, {"role": "user", "content": "follow-up"}])
+    turn_next = await _first_request(
+        config, [*replayed, {"role": "user", "content": "follow-up"}], _clock(11, 9)
+    )
     blocks = _blocks(turn_next)
 
-    # The replayed prefix is byte-identical to turn N's first request (minus markers).
+    # system (static prompt + date/timezone) is byte-identical although the clocks differ.
+    assert turn_next["system"] == turn_n["system"]
+    assert "11:05" not in json.dumps(turn_n["system"])
+    # The replayed prefix is byte-identical to turn N's cached entry (minus markers).
     assert _without_cache_control(blocks[: len(entry_n)]) == _without_cache_control(entry_n)
-    # The explicit breakpoint sits on prompt N: exactly where turn N's entry ends.
-    assert _message_breakpoints(turn_next) == [len(entry_n) - 1]
+    # The history breakpoint sits on prompt N: exactly where turn N's entry ends; the
+    # other one on the live prompt, followed only by the time note.
+    assert _message_breakpoints(turn_next) == [len(entry_n) - 1, len(blocks) - 2]
     assert blocks[len(entry_n) - 1]["text"] == "do a long task"
+    assert blocks[-2]["text"] == "follow-up"
+    assert _time_note_blocks(turn_next) == [len(blocks) - 1]
+    assert blocks[-1]["text"] == "[Current local time: 2026-12-03 11:09 UTC (UTC+00:00)]"
     # The automatic breakpoint (last block) alone would look back too few blocks to
     # reach that entry, so without the explicit one the whole history is rewritten.
     assert len(blocks) - len(entry_n) > LOOKBACK_BLOCKS
@@ -355,15 +387,31 @@ async def test_history_breakpoint_stays_on_every_request_of_the_tool_loop(
             _message_response([{"type": "text", "text": "done"}], "end_turn"),
         ],
     )
-    await _run(_adapter(config), model, [*HISTORY, {"role": "user", "content": "third question"}])
+    # A clock that advances on every call: recomputing the time per model request would
+    # give the two requests different notes.
+    minutes = itertools.count(5)
+
+    def ticking_clock() -> datetime:
+        return datetime(2026, 12, 3, 11, next(minutes), tzinfo=UTC)
+
+    await _run(
+        _adapter(config, ticking_clock),
+        model,
+        [*HISTORY, {"role": "user", "content": "third question"}],
+    )
 
     assert len(bodies) == 2
     for body in bodies:
-        (marked,) = _message_breakpoints(body)
-        # The last replayed user prompt, not the live prompt or the tool loop.
-        assert _blocks(body)[marked]["text"] == "second question"
+        history_mark, prompt_mark = _message_breakpoints(body)
+        # The last replayed user prompt and the live prompt, not the tool loop.
+        assert _blocks(body)[history_mark]["text"] == "second question"
+        assert _blocks(body)[prompt_mark]["text"] == "third question"
+        assert _time_note_blocks(body) == [prompt_mark + 1]
         assert "cache_control" in body
         assert _breakpoint_count(body) <= MAX_CACHE_BREAKPOINTS
+    # The time note is computed once per run: all requests of the tool loop carry the same one.
+    notes = {json.dumps(_blocks(body)[_time_note_blocks(body)[0]]) for body in bodies}
+    assert len(notes) == 1
 
 
 @pytest.mark.asyncio
@@ -372,13 +420,13 @@ async def test_history_breakpoint_one_hour_ttl_keeps_ttl_order(config: RuntimeCo
         _with_model_config(config, prompt_cache_history_ttl="1h"),
         [*HISTORY, *_tool_rounds(3), {"role": "user", "content": "next"}],
     )
-    (marked,) = _message_breakpoints(body)
+    marked, _prompt_mark = _message_breakpoints(body)
     assert _blocks(body)[marked] == {
         "text": "second question",
         "type": "text",
         "cache_control": {"type": "ephemeral", "ttl": "1h"},
     }
-    # Tools -> system -> messages -> automatic: 1h everywhere, never 5m before 1h.
+    # System -> messages -> automatic: 1h everywhere, never 5m before 1h.
     assert [cc.get("ttl") for cc in _block_breakpoints(body)] == ["1h", "1h", "1h"]
     assert body["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
     assert _breakpoint_count(body) == MAX_CACHE_BREAKPOINTS
@@ -409,7 +457,10 @@ def test_history_cache_point_marks_last_user_prompt_without_mutating_history() -
 
 
 @pytest.mark.asyncio
-async def test_first_turn_has_no_explicit_message_breakpoint(config: RuntimeConfig) -> None:
+async def test_first_turn_has_no_history_breakpoint(config: RuntimeConfig) -> None:
     body = await _first_request(config, [{"role": "user", "content": "hello"}])
-    assert _message_breakpoints(body) == []
+    # Only the live prompt's, before its time note.
+    (marked,) = _message_breakpoints(body)
+    assert _blocks(body)[marked]["text"] == "hello"
+    assert _time_note_blocks(body) == [marked + 1]
     assert body["cache_control"] == {"type": "ephemeral", "ttl": "5m"}

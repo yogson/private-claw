@@ -421,6 +421,8 @@ class TestRunTurnExceptionWrapping:
         adapter._max_tokens = 1024
         adapter._model_config = ModelConfig(default_model_id="test", model_allowlist=["test"])
         adapter._system_prompt = "test"
+        adapter._clock = lambda: datetime(2026, 12, 3, tzinfo=UTC)
+        adapter._timezone, adapter._timezone_name = UTC, "UTC"
         adapter._agent = mock_agent
 
         deps = TurnDeps()
