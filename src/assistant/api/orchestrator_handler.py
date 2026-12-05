@@ -602,9 +602,9 @@ async def _handle_compact_request(
     )
 
 
-RECAP_EMPTY_TEXT = "Nothing here yet."
-RECAP_DISABLED_TEXT = "Session recap is disabled."
-RECAP_FAILED_TEXT = "Couldn't build a recap right now."
+RECAP_EMPTY_TEXT = "Пока здесь ничего нет."
+RECAP_DISABLED_TEXT = "Краткий пересказ сессии отключён."
+RECAP_FAILED_TEXT = "Не удалось составить пересказ прямо сейчас."
 
 
 async def _handle_wtf_request(

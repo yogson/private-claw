@@ -342,15 +342,15 @@ class TestSessionRecapService:
         markers = (
             "🎯",
             "📍",
-            "✅ Done:",
-            "⏭ Next:",
+            "✅ Готово:",
+            "⏭ Дальше:",
             "2–4 sentences",
             "up to 5",
             "up to 3",
-            "same language as the conversation",
+            "Always write the recap in Russian",
             "Earlier context",
             "nothing remains",
-            "Output only the recap.",
+            "Output only the recap, in Russian.",
         )
         for marker in markers:
             assert marker in RECAP_PROMPT

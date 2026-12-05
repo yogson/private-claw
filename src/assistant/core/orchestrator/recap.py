@@ -43,18 +43,19 @@ The input may begin with an "Earlier context" block — a summary of the older p
 this same conversation. Use it as background; where it differs from the dialogue
 that follows, the dialogue shows the current state.
 
-Write in the same language as the conversation, in plain, natural phrasing.
+Always write the recap in Russian, regardless of the language of the conversation,
+in plain, natural phrasing.
 
 Format:
 🎯 <2–4 sentences: the essence of the task>
 📍 <one sentence: the current stage>
-✅ Done:
+✅ Готово:
 • <up to 5 short bullets — key results so far>
-⏭ Next:
+⏭ Дальше:
 • <up to 3 short bullets — what remains to finish the task>
-If the task is finished and nothing remains, end the recap after the ✅ Done section.
+If the task is finished and nothing remains, end the recap after the ✅ Готово section.
 
-Output only the recap.\
+Output only the recap, in Russian.\
 """
 
 OMITTED_MARKER = "[earlier messages omitted]"
